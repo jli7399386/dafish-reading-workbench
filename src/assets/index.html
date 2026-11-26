@@ -1,0 +1,409 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#cdb28a">
+<title>大肥鱼看书图文工作台</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body data-theme="parchment" data-mode="page">
+
+<!-- ===================== 主页 ===================== -->
+<section id="home" class="view">
+  <div class="hm">
+    <img class="hm-logo" src="images/appicon.jpg" alt="大肥鱼看书图文工作台图标">
+    <h1>大肥鱼看书图文工作台</h1>
+    <p class="hm-sub">看书 · 写文 · 修图 · 画图</p>
+    <div class="hm-cards">
+      <button class="hm-card c1" data-go="shelf"><b>📖 看书</b><span>TXT / MD / EPUB / PDF</span></button>
+      <button class="hm-card c2" data-go="write"><b>✍ 写文</b><span>纯本地文本编辑</span></button>
+      <button class="hm-card c3" data-go="photo"><b>🖼 修图</b><span>裁剪 · 拼接 · 抠图 · 预览</span></button>
+      <button class="hm-card c4" data-go="draw"><b>🎨 画图</b><span>画笔 · 几何 · 缩放 · 底图</span></button>
+    </div>
+    <button class="hm-set" id="btnHomeSet">⚙ 设置</button>
+    <div class="hm-ver" id="hmVer">v—</div>
+  </div>
+</section>
+
+
+<!-- ===================== 修图 ===================== -->
+<section id="photo" class="view">
+  <header class="app-head">
+    <div class="brand"><div class="seal">图</div><div><h1>修图</h1><p id="phInfo">还没有选图片</p></div></div>
+    <div class="head-acts"><button class="round" id="phBack">‹</button></div>
+  </header>
+  <div class="ph-body">
+    <div class="dr-actions ph-actions">
+      <button class="btn" id="phPick">📂 选图</button>
+      <button class="btn" id="phUndo" disabled>↶ 撤销</button>
+      <button class="btn" id="phView" disabled>🔍 预览</button>
+      <button class="btn" id="phSave" disabled>💾 保存</button>
+    </div>
+    <div class="ph-canvas-wrap" id="phWrap">
+      <canvas id="phCanvas"></canvas>
+      <div class="ph-empty" id="phEmpty">选择一张图片开始</div>
+    </div>
+    <div class="ph-tools">
+      <div class="tgroup">
+        <div class="tgroup-title">旋转 / 翻转</div>
+        <div class="btnrow">
+          <button class="btn" id="phRotL">↺ 左转 90°</button>
+          <button class="btn" id="phRotR">↻ 右转 90°</button>
+          <button class="btn" id="phFlipH">⇄ 水平翻转</button>
+          <button class="btn" id="phFlipV">⇅ 垂直翻转</button>
+        </div>
+      </div>
+      <div class="tgroup">
+        <div class="tgroup-title">缩放尺寸</div>
+        <div class="btnrow">
+          <input id="phW" type="number" placeholder="宽" style="flex:1">
+          <input id="phH" type="number" placeholder="高" style="flex:1">
+          <button class="btn" id="phResize">应用</button>
+        </div>
+        <div class="btnrow"><label class="chk-l"><input type="checkbox" id="phKeepRatio" checked>保持比例</label></div>
+      </div>
+      <div class="tgroup">
+        <div class="tgroup-title">裁剪</div>
+        <p class="tnote">拖动下方滑块选择要保留的区域</p>
+        <div class="btnrow"><span class="mini" id="phCropInfo">未裁剪</span></div>
+        <input type="range" id="phCropL" min="0" max="100" value="0" class="rng">
+        <input type="range" id="phCropT" min="0" max="100" value="0" class="rng">
+        <input type="range" id="phCropR" min="0" max="100" value="100" class="rng">
+        <input type="range" id="phCropB" min="0" max="100" value="100" class="rng">
+        <button class="btn" id="phCrop">按选择裁剪</button>
+      </div>
+      <div class="tgroup">
+        <div class="tgroup-title">亮度 / 对比度 / 饱和度</div>
+        <div class="btnrow">
+          <span class="mini" style="width:44px">亮度</span>
+          <input type="range" class="rng" id="phBright" min="0" max="200" value="100" style="flex:1">
+          <span class="mini" id="phBrightVal" style="width:34px;text-align:right">100</span>
+        </div>
+        <div class="btnrow">
+          <span class="mini" style="width:44px">对比度</span>
+          <input type="range" class="rng" id="phContrast" min="0" max="200" value="100" style="flex:1">
+          <span class="mini" id="phContrastVal" style="width:34px;text-align:right">100</span>
+        </div>
+        <div class="btnrow">
+          <span class="mini" style="width:44px">饱和度</span>
+          <input type="range" class="rng" id="phSat" min="0" max="200" value="100" style="flex:1">
+          <span class="mini" id="phSatVal" style="width:34px;text-align:right">100</span>
+        </div>
+        <div class="btnrow">
+          <button class="btn" id="phAdjReset">↺ 还原（全部 100）</button>
+        </div>
+        <div class="btnrow"><span class="mini">拖完松手就生效；数值是相对原图的绝对值，不是累加。</span></div>
+      </div>
+      <div class="tgroup">
+        <div class="tgroup-title">格式转换 / 压缩</div>
+        <div class="btnrow">
+          <select id="phFmt">
+            <option value="image/png">PNG（可透明）</option>
+            <option value="image/jpeg">JPG（照片）</option>
+            <option value="image/webp">WebP（体积小）</option>
+          </select>
+          <input id="phQ" type="number" min="10" max="100" value="92" style="width:78px">
+        </div>
+        <div class="btnrow"><span class="mini">质量 10–100（仅 JPG/WebP 有效）</span></div>
+      </div>
+      <div class="tgroup">
+        <div class="tgroup-title">简单抠图（纯色背景）</div>
+        <p class="tnote">选择背景色，调容差，把相近的颜色变透明</p>
+        <div class="btnrow">
+          <input id="phKeyColor" type="color" value="#ffffff" style="width:60px;height:40px;padding:2px">
+          <input id="phTol" type="range" min="0" max="120" value="30" style="flex:1">
+          <span class="mini" id="phTolVal">30</span>
+        </div>
+        <div class="btnrow">
+          <button class="btn" id="phKey">应用抠图</button>
+        </div>
+        <div class="btnrow"><span class="mini">抠图后请保存为 PNG，否则透明会变成黑/白</span></div>
+      </div>
+      <div class="tgroup">
+        <div class="tgroup-title">拼接长图</div>
+        <div class="btnrow">
+          <button class="btn" id="phStitchPick">选择多张图片…</button>
+          <button class="btn" id="phStitchRun" disabled>🧵 纵向拼接</button>
+        </div>
+        <div class="btnrow">
+          <label class="chk-l"><input type="checkbox" id="phStitchSameW" checked>统一宽度</label>
+        </div>
+        <div class="btnrow">
+          <label class="chk-l"><input type="checkbox" id="phStitchOrder" checked>按文件选择顺序</label>
+        </div>
+        <div class="btnrow"><span class="mini" id="phStitchInfo">还没选图片（选 2 张以上）</span></div>
+        <div class="btnrow"><span class="mini">拼好后会变成当前图片，可以用上面的裁剪/格式再处理，然后保存。</span></div>
+      </div>
+      <div class="tgroup">
+        <div class="tgroup-title">输出目录</div>
+        <div class="btnrow">
+          <span class="mini" id="phOut" style="flex:1;word-break:break-all">/storage/emulated/0/0大肥鱼临时文件夹0/</span>
+          <button class="btn" id="phOutPick">更改</button>
+        </div>
+        <div class="btnrow"><span class="mini" id="phState"></span></div>
+      </div>
+    </div>
+  </div>
+  <div class="ph-view" id="phViewMask">
+    <img id="phViewImg" alt="预览">
+    <div class="ph-view-tip">双指缩放 · 拖动移动 · 轻点退出</div>
+  </div>
+</section>
+
+<!-- ===================== 画图 ===================== -->
+<section id="draw" class="view">
+  <header class="app-head">
+    <div class="brand"><div class="seal">笔</div><div><h1>画图</h1><p id="drInfo">随便画点什么吧</p></div></div>
+    <div class="head-acts">
+      <button class="round" id="drBack">‹</button>
+    </div>
+  </header>
+  <div class="dr-body">
+    <!-- 常用操作条：钉在画布上方，永远不用滚动去找 -->
+    <div class="dr-actions">
+      <button class="btn dr-mode" id="drModeToggle">✏️ 拿起笔</button>
+      <button class="btn" id="drUndo">↶ 撤销</button>
+      <button class="btn" id="drClear">🗑 清空</button>
+      <button class="btn" id="drSave">💾 保存</button>
+    </div>
+    <div class="dr-canvas-wrap" id="drWrap">
+      <div class="dr-stage" id="drStage">
+        <canvas id="drCanvas" width="1200" height="1600"></canvas>
+        <canvas class="dr-ov" id="drGrid" width="1200" height="1600"></canvas>
+        <canvas class="dr-ov" id="drGuide" width="1200" height="1600"></canvas>
+      </div>
+    </div>
+    <div class="dr-zoombar">
+      <button class="btn" id="drZoomOut">−</button>
+      <span class="dr-zoom-val" id="drZoomVal">100%</span>
+      <button class="btn" id="drZoomIn">＋</button>
+      <button class="btn" id="drZoomFit">适应</button>
+      <span class="dr-coord" id="drCoord">双指可缩放 / 移动</span>
+    </div>
+    <div class="dr-tools">
+      <div class="tgroup">
+        <div class="tgroup-title">工具</div>
+        <div class="btnrow">
+          <button class="btn" id="drPen">✏️ 画笔</button>
+          <button class="btn" id="drLine">📏 直线</button>
+          <button class="btn" id="drRect">▭ 矩形</button>
+          <button class="btn" id="drCircle">◯ 圆</button>
+        </div>
+        <div class="btnrow">
+          <button class="btn" id="drEraser">🧽 橡皮</button>
+          <button class="btn" id="drFill">🪣 填充</button>
+          <button class="btn" id="drImportBg">🖼 导入底图</button>
+          <button class="btn" id="drClearTool">↺ 重置工具</button>
+        </div>
+      </div>
+      <div class="tgroup">
+        <div class="tgroup-title">画笔颜色</div>
+        <div class="palette" id="drPalette"></div>
+      </div>
+      <div class="tgroup">
+        <div class="tgroup-title">笔刷大小</div>
+        <div class="btnrow">
+          <input type="range" id="drSize" min="1" max="80" value="4" style="flex:1">
+          <span class="mini" id="drSizeVal">4</span>
+        </div>
+        <div class="btnrow" id="drSizes"></div>
+      </div>
+      <div class="tgroup">
+        <div class="tgroup-title">画布</div>
+        <div class="btnrow">
+          <select id="drSizeSel">
+            <option value="1200x1600">1200 × 1600（竖 3:4）</option>
+            <option value="1000x1000">1000 × 1000（方图）</option>
+            <option value="1080x1920">1080 × 1920（竖屏）</option>
+            <option value="1600x1200">1600 × 1200（横 4:3）</option>
+            <option value="900x1200">900 × 1200（小图）</option>
+          </select>
+        </div>
+        <div class="btnrow">
+          <label class="chk-l"><input type="checkbox" id="drSnap" checked>横平竖直吸附</label>
+          <label class="chk-l"><input type="checkbox" id="drGridOn" checked>网格</label>
+          <label class="chk-l"><input type="checkbox" id="drCoordOn" checked>坐标</label>
+        </div>
+        <div class="btnrow"><span class="mini" id="drState"></span></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ===================== 书架 ===================== -->
+<section id="shelf" class="view">
+  <header class="app-head">
+    <div class="brand">
+      <div class="seal">书</div>
+      <div>
+        <h1>我的书架</h1>
+        <p>本地 · 离线 · 不上传</p>
+      </div>
+    </div>
+    <div class="head-acts">
+      <button class="round" id="shBack" title="回主页">‹</button>
+      <button class="round" id="btnFiles" title="浏览文件">☰</button>
+      <button class="round solid" id="btnImport" title="导入书籍">＋</button>
+    </div>
+  </header>
+
+  <div class="shelf-search">
+    <input id="shelfSearch" type="search" placeholder="搜索书名 / 作者" autocomplete="off">
+  </div>
+
+  <div class="shelf-scroll">
+    <div class="shelf-note" id="shelfNote"></div>
+    <div class="grid" id="grid"></div>
+
+    <div class="empty" id="empty">
+      <div class="empty-art"><i></i><i></i><i></i></div>
+      <h2>书架还空着</h2>
+      <p>TXT / Markdown / HTML 都能导进来，EPUB 下一步加</p>
+      <button class="ghost" id="btnImport2">＋ 导入第一本</button>
+      <p style="margin-top:18px"><a href="#" id="btnDemo" style="color:inherit;font-size:15px;opacity:.75">先看个示例 ›</a></p>
+    </div>
+  </div>
+</section>
+
+<!-- ===================== 阅读器 ===================== -->
+<section id="reader" class="view">
+  <div class="stage" id="stage"></div>
+
+  <div class="tts-pill" id="ttsPill"></div>
+  <div class="reader-top" id="rTop">
+    <button class="round" id="btnMark" title="书签">☆</button>
+    <div class="r-title"><span id="rChap">第一章</span></div>
+    <button class="round" id="btnBack" title="退出">✕</button>
+  </div>
+
+  <div class="reader-bottom" id="rBot">
+    <div class="prog">
+      <input type="range" id="prog" min="0" max="1000" value="0">
+      <div class="prog-meta"><span id="pPageLabel">1 / 1</span><span id="pPercent">0%</span></div>
+    </div>
+    <div class="tts-row" id="ttsBar">
+      <button id="ttsPrev" title="上一句">⏮</button>
+      <button id="ttsPlay" title="暂停">⏸</button>
+      <button id="ttsNext" title="下一句">⏭</button>
+      <span class="tts-info" id="ttsInfo">朗读中</span>
+      <button id="ttsRate" title="语速">1.0×</button>
+      <button id="ttsSetBtn" title="语音设置">⚙</button>
+      <button id="ttsClose" title="停止">✕</button>
+    </div>
+    <div class="tools">
+      <button data-tool="toc">目录</button>
+      <button data-tool="search">搜索</button>
+      <button data-tool="tts">朗读</button>
+      <button data-tool="theme">主题</button>
+      <button data-tool="type">字号</button>
+      <button data-tool="mode">翻页</button>
+    </div>
+  </div>
+</section>
+
+<!-- ===================== PDF ===================== -->
+<section id="pdf" class="view">
+  <div class="reader-top" id="pdfTop">
+    <button class="round" id="pdfBack" title="退出">✕</button>
+    <div class="r-title"><span id="pdfTitle">PDF</span></div>
+    <button class="round" id="pdfZoom" title="缩放">1×</button>
+  </div>
+  <div class="pdf-stage" id="pdfStage"><img id="pdfImg" alt=""></div>
+  <div class="reader-bottom" id="pdfBottom">
+    <div class="prog">
+      <input type="range" id="pdfProg" min="0" max="1000" value="0">
+      <div class="prog-meta"><span id="pdfPageLabel">1 / 1</span><span id="pdfPercent">0%</span></div>
+    </div>
+  </div>
+</section>
+
+<!-- ===================== 编辑器 ===================== -->
+<section id="editor" class="view">
+  <div class="ed-head">
+    <button class="back" id="edBack">‹</button>
+    <div class="ed-name" id="edName" title="点一下改文件名">未命名.md</div>
+    <button id="edSave">保存</button>
+  </div>
+  <div class="ed-path"><span id="edPath"></span><button id="edDirPick">保存目录</button></div>
+  <div class="findbar" id="edFindBar">
+    <input id="edFindInput" placeholder="查找…">
+    <button class="ghost" id="edFindPrev" style="padding:8px 12px">上一个</button>
+    <button class="ghost" id="edFindNext" style="padding:8px 12px">下一个</button>
+    <span class="find-info" id="edFindInfo"></span>
+    <input id="edReplaceInput" placeholder="替换为…">
+    <button class="ghost" id="edReplace" style="padding:8px 12px">替换</button>
+    <button class="ghost" id="edReplaceAll" style="padding:8px 12px">全部</button>
+  </div>
+  <textarea id="edArea" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea>
+  <div class="ed-foot">
+    <button id="edFind">查找</button>
+    <button id="edOpen">📂 打开</button>
+    <button id="edNew">＋新建</button>
+    <button id="edClear">🧹 清空</button>
+    <button id="edSaveAs">另存为</button>
+    <select id="edEnc">
+      <option value="utf-8">UTF-8</option>
+      <option value="utf-8-bom">UTF-8 BOM</option>
+      <option value="utf-16le">UTF-16 LE</option>
+      <option value="utf-16be">UTF-16 BE</option>
+      <option value="gb18030">GB18030 / GBK</option>
+      <option value="big5">Big5</option>
+      <option value="shift_jis">Shift_JIS</option>
+      <option value="euc-kr">EUC-KR</option>
+      <option value="windows-1252">Windows-1252</option>
+    </select>
+    <span class="stat" id="edStat">0 字</span>
+  </div>
+</section>
+
+<!-- ===================== 文件浏览 ===================== -->
+<section id="files" class="view">
+  <div class="ed-head">
+    <button class="back" id="flBack">‹</button>
+    <div class="ed-name" id="flPath">/storage/emulated/0</div>
+    <button id="flUp" style="background:var(--paper-2);color:var(--ink)">↑</button>
+  </div>
+  <div class="fl-list" id="flList"></div>
+</section>
+
+<!-- ===================== 面板 ===================== -->
+<div class="toc" id="searchPanel">
+  <h3><span>全文搜索</span><button id="searchClose">✕</button></h3>
+  <div class="search-bar">
+    <input id="searchInput" type="search" placeholder="输入关键词，回车搜索" autocomplete="off">
+    <button id="searchGo">搜索</button>
+  </div>
+  <div class="toc-list" id="searchList"></div>
+</div>
+
+<div class="toc" id="ttsSet">
+  <h3><span>语音朗读</span><button id="ttsSetClose">✕</button></h3>
+  <div class="toc-list" id="ttsSetBody"></div>
+</div>
+
+<div class="mask" id="mask"></div>
+
+<aside class="toc" id="toc">
+  <h3><span id="tocTitle">目录</span><button id="tocClose">✕</button></h3>
+  <div class="toc-tabs">
+    <button data-ttab="toc" class="on">目录</button>
+    <button data-ttab="marks">书签</button>
+  </div>
+  <div class="toc-list" id="tocList"></div>
+  <div class="toc-list" id="markList" style="display:none"></div>
+</aside>
+
+<div class="sheet" id="sheet">
+  <h3 id="sheetTitle">阅读设置</h3>
+  <p class="hint" id="sheetHint">调成你看着最舒服的样子</p>
+  <div id="sheetBody"></div>
+</div>
+
+<div class="toast" id="toast"></div>
+<input type="file" id="filePick" accept=".txt,.md,.markdown,.text,.html,.htm" multiple hidden>
+
+<script src="lib/secgec.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
