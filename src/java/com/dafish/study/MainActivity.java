@@ -15,6 +15,7 @@ import android.speech.tts.UtteranceProgressListener;
 import java.util.Locale;
 import android.os.Environment;
 import android.provider.Settings;
+import android.view.ActionMode;
 import android.view.KeyEvent;
 import android.view.Window;
 import android.webkit.JavascriptInterface;
@@ -158,6 +159,27 @@ public class MainActivity extends Activity {
                 dispatchExternalFile();
             }
         } catch (Exception ignored) {}
+    }
+
+    /* 阅读页用自己画的选字条，尽量屏蔽系统那条。
+       ⚠️ 实测：这条路在华为/HarmonyOS 上拦不住 WebView 自己发起的悬浮 ActionMode，
+       系统条仍会出现。要彻底屏蔽得继承 WebView 重写 startActionMode。
+       原因：Chromium 在拖动选区把手（MenuSourceType.ADJUST_SELECTION）后会先把
+       选字弹窗收掉，而它只会在「窗口重新获得焦点」时调用
+       restoreSelectionPopupsIfNecessary() 恢复 —— 所以表现为「拖完选区，复制条
+       不见了；切出应用再切回来又出现」。这个行为无法从 JS 侧修正。 */
+    private boolean readerSelectMode = false;
+
+    @Override
+    public ActionMode onWindowStartingActionMode(ActionMode.Callback callback, int type) {
+        if (readerSelectMode) return null;
+        return super.onWindowStartingActionMode(callback, type);
+    }
+
+    @Override
+    public ActionMode onWindowStartingActionMode(ActionMode.Callback callback) {
+        if (readerSelectMode) return null;
+        return super.onWindowStartingActionMode(callback);
     }
 
     @Override
@@ -444,6 +466,36 @@ public class MainActivity extends Activity {
                 }
             });
         }
+
+        /* 复制到系统剪贴板。
+           坑：页面是从 file:///android_asset/ 加载的，属于非安全上下文，
+           navigator.clipboard.writeText() 会被直接拒绝；document.execCommand('copy')
+           在 WebView 里也不可靠（表现为「提示复制失败」）。原生这条路永远可用。 */
+        @JavascriptInterface
+        public String copyText(String txt) {
+            try {
+                android.content.ClipboardManager cm = (android.content.ClipboardManager)
+                        getSystemService(android.content.Context.CLIPBOARD_SERVICE);
+                if (cm == null) return "ERR:no-service";
+                final String s = (txt == null) ? "" : txt;
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("text", s));
+                // 写完立刻回读确认（应用在前台时才允许读剪贴板）
+                try {
+                    android.content.ClipData back = cm.getPrimaryClip();
+                    String got = (back != null && back.getItemCount() > 0)
+                            ? String.valueOf(back.getItemAt(0).coerceToText(MainActivity.this)) : "";
+                    if (got.equals(s)) return "ok:" + s.length();
+                    if (got.isEmpty()) return "ok:" + s.length() + ":unverified";
+                    return "ERR:mismatch back=" + got.length() + " want=" + s.length();
+                } catch (Exception e2) {
+                    return "ok:" + s.length() + ":unverified";
+                }
+            } catch (Exception e) { return "ERR:" + e; }
+        }
+
+        /* 阅读页开关：开了就不让系统弹选字菜单，改用页面里自绘的 */
+        @JavascriptInterface
+        public void setReaderSelectMode(boolean on) { readerSelectMode = on; }
 
         /* 草稿目录（应用私有）：画图/写文的未完成内容存这儿，
            卸载才丢，也不会弄脏用户自己的文件夹。返回绝对路径。 */

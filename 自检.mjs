@@ -70,6 +70,23 @@ const html = read('index.html');
   else ok('版本号一致（' + ver + '）');
 }
 
+/* ---------- 5b. AndroidManifest 的版本号也要同步 ----------
+   v8.2 之后清单里的 versionName/versionCode 一直没改，系统里永远显示 8.2，
+   排查问题时无法判断装的是哪一版。这条必须卡住。 */
+{
+  const man = fs.readFileSync(path.join(SRC, 'AndroidManifest.xml'), 'utf8');
+  const ver = (fs.readFileSync(path.join(SRC, 'build.sh'), 'utf8').match(/VERSION="([^"]+)"/) || [])[1];
+  const mv = (man.match(/android:versionName="([^"]+)"/) || [])[1];
+  const mc = (man.match(/android:versionCode="(\d+)"/) || [])[1];
+  // 版本号 → versionCode 的固定公式：主*10000 + 次*100 + 修订
+  // （以前用「去掉点」，9.17→10.0 会算出 100 < 917，安卓直接拒绝升级）
+  const seg = String(ver).split('.').map(function (x) { return parseInt(x, 10) || 0; });
+  const wantCode = String((seg[0] || 0) * 10000 + (seg[1] || 0) * 100 + (seg[2] || 0));
+  if (mv !== ver) bad(`AndroidManifest versionName=${mv} 与 build.sh VERSION=${ver} 不一致`);
+  else if (mc !== wantCode) bad(`AndroidManifest versionCode=${mc}，按版本号应递增到 ${wantCode}`);
+  else ok(`清单版本号同步（${mv} / code ${mc}）`);
+}
+
 /* ---------- 6. JS 里引用的 id 必须真的存在于 HTML ---------- */
 {
   const declared = declaredIds();
@@ -128,6 +145,25 @@ const html = read('index.html');
   offenders.length
     ? bad('AndroidBridge.readText() 必须包在 JSON.parse() 里，正文请用 readTextPlain()：' + offenders.join(' ; '))
     : ok('readText() 的调用都按 JSON 解析了');
+}
+
+/* ---------- 6e. 选字条按钮必须排在「轻点取消选区」之前 ----------
+   v9.6 真事故：为了「轻点一下取消选区」，把选区判断提到了排除 UI 之前，
+   结果点「复制 / 全选 / ✕」时 pointerup 先把选区和条子清了，按钮的 click
+   根本轮不到 —— 表现是点了复制完全没反应、连提示都没有。
+   定位方式：找到「selActiveAt >= st.t」那处判断，往回找最近的 pointerup 注册，
+   看这两者之间有没有先排除 .sel-bar。 */
+{
+  const iSel = js.indexOf('selActiveAt >= st.t');
+  if (iSel < 0) {
+    warn('没找到 reader 的轻点判断，跳过选字条顺序检查');
+  } else {
+    const iStart = js.lastIndexOf("addEventListener('pointerup'", iSel);
+    const body = iStart < 0 ? '' : js.slice(iStart, iSel);
+    if (!body) bad('reader 的 pointerup 里找不到选区判断，结构变了，需人工确认');
+    else if (body.indexOf('.sel-bar') < 0) bad('pointerup 里「排除 .sel-bar」排在「取消选区」之后：点复制会没反应');
+    else ok('选字条按钮优先于轻点判定');
+  }
 }
 
 /* ---------- 7. 顶层 const/let 不能出现在首次使用之后（TDZ 坑） ---------- */

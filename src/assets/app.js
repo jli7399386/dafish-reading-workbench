@@ -17,7 +17,7 @@ window.onerror = function (msg, src, line) {
 const $  = s => document.querySelector(s);
 const $$ = s => Array.from(document.querySelectorAll(s));
 const hasBridge = typeof AndroidBridge !== 'undefined';
-const APP_VERSION = '9.1';
+const APP_VERSION = '10.10';
 
 /* ---------------- 小工具 ---------------- */
 const esc = s => String(s == null ? '' : s)
@@ -151,6 +151,7 @@ window.dshBack = function () {
   if (sep && sep.classList.contains('show')) { closeSearch(); return true; }
   if ($('#pdf').classList.contains('active')) { closePdf(); return true; }
   if ($('#reader').classList.contains('active')) { closeReader(); return true; }
+  if (selBar) { hideSelBar(); try { window.getSelection().removeAllRanges(); } catch (e) {} return true; }
   if ($('#editor').classList.contains('active')) { $('#edBack').click(); return true; }
   if ($('#photo').classList.contains('active')) { gotoModule('home'); return true; }
   if ($('#draw').classList.contains('active')) { gotoModule('home'); return true; }
@@ -758,6 +759,7 @@ async function openBook(id) {
   $$('.view').forEach(v => v.classList.remove('active'));
   $('#reader').classList.add('active');
   setScreen('reader');
+  // 不再屏蔽系统选字菜单（分页重构后系统那条稳定可用）
   const tocTitle = $('#tocTitle');
   if (tocTitle) tocTitle.textContent = b.title;
   showBars(true);
@@ -767,6 +769,9 @@ async function openBook(id) {
 
 function closeReader() {
   try { if (T.on) stopReading(); } catch (e) {}
+  try { if (hasBridge && AndroidBridge.setReaderSelectMode) AndroidBridge.setReaderSelectMode(false); } catch (e) {}
+  hideSelBar();
+  try { window.getSelection().removeAllRanges(); } catch (e) {}
   saveProgress();
   R.book = null;
   showShelf();
@@ -823,11 +828,16 @@ function makeFlow(chapterHtml, pw, ph) {
   const flow = document.createElement('div');
   flow.className = 'flow';
   flow.style.width = pw + 'px';
-  flow.style.height = ph + 'px';
-  flow.style.columnWidth = pw + 'px';
-  flow.style.columnGap = '0px';
+  // 尾部垫一整页：否则最后一页内容不足一页时，scrollTop 会被夹在
+  // scrollHeight - 页高 处，导致最后页顶部那行被切掉一半。
+  flow.style.paddingBottom = Math.round(ph) + 'px';
+  // ⚠️ 2026-11-27 重构：这里原来是 height + columnWidth（整章摊成一条超宽的多列带子，
+  // 靠 left 位移显示当前页）。那套结构下 Chromium 对「可视区首行」的选区判定会错位：
+  // 首行往右拖，锚点被重置到栏首。现在改成**普通纵向文本流**，按页高裁切 + scrollTop
+  // 定位 —— 和「上下滚动」模式走同一条渲染/命中路径，选区就正常了。
   flow.innerHTML = chapterHtml;
 
+  clip.dataset.clip = '1';
   clip.appendChild(flow);
   wrap.appendChild(clip);
   return { wrap: wrap, flow: flow, clip: clip };
@@ -864,52 +874,160 @@ function layoutChapter(ci, targetPi, dir) {
   stage.innerHTML = '';
   stage.appendChild(made.wrap);
   R.flow = made.flow;
+  made.clip.scrollTop = 0;
   applyHighlights(R.flow);
-  R.pages = Math.max(1, Math.ceil((made.flow.scrollWidth - 1) / pw));
+  R.pageTops = computePageTops(made.flow, ph);
+  R.pages = (R.pageTops && R.pageTops.length)
+    ? R.pageTops.length
+    : Math.max(1, Math.ceil((made.flow.offsetHeight - 1) / ph));
   R.pi = Math.max(0, Math.min(R.pages - 1, targetPi || 0));
   applyPage(false);
   updateFoot(); updateProgressUI(); updateMarkBtn();
 }
 
+/* ============================================================
+   分页：按「实际文字行盒」分组
+   ------------------------------------------------------------
+   不能用「内容高度 ÷ 页高」硬切，那样页边界会把一行字拦腰截断。
+   这里用 Range.getClientRects() 拿到每一行文字的真实位置，再把行按高度
+   装进一页，页边界永远落在行与行之间。
+   ============================================================ */
+function computePageTops(flow, ph) {
+  const tops = [];
+  try {
+    const walker = document.createTreeWalker(flow, NodeFilter.SHOW_TEXT, null);
+    const range = document.createRange();
+    let node;
+    while ((node = walker.nextNode())) {
+      if (!node.nodeValue || !node.nodeValue.trim()) continue;
+      range.selectNodeContents(node);
+      const rects = range.getClientRects();
+      for (let i = 0; i < rects.length; i++) {
+        if (rects[i].height > 1) tops.push(Math.round(rects[i].top));
+      }
+    }
+  } catch (e) {}
+  if (!tops.length) return null;
+  tops.sort(function (a, b) { return a - b; });
+  const uniq = [];
+  for (let i = 0; i < tops.length; i++) {
+    if (!uniq.length || tops[i] - uniq[uniq.length - 1] > 2) uniq.push(tops[i]);
+  }
+  const flowTop = flow.getBoundingClientRect().top;
+  const starts = [];
+  let i = 0;
+  while (i < uniq.length) {
+    const base = uniq[i];
+    starts.push(base - flowTop);
+    let j = i;
+    while (j + 1 < uniq.length && (uniq[j + 1] - base) < ph - 2) j++;
+    i = j + 1;
+  }
+  return starts;
+}
+
+/* 内容坐标 → 页码 */
+function pageOfOffset(y) {
+  if (!R.pageTops || !R.pageTops.length) {
+    return Math.max(0, Math.min(Math.max(0, R.pages - 1), Math.floor(y / R.pageH)));
+  }
+  // 容差 2px：页顶位置是取整记录的，而运行时算出来的字符位置是小数，
+  // 不加容差时「本页第一个字」可能比页顶早零点几像素，被判到上一页、
+  // 于是朗读就从页面的第二个字开始（用户看到的就是「跳过第一个字」）。
+  const EPS = 2;
+  let lo = 0, hi = R.pageTops.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (R.pageTops[mid] <= y + EPS) lo = mid; else hi = mid - 1;
+  }
+  return Math.max(0, Math.min(R.pages - 1, lo));
+}
+
+/* 当前页定位：优先用剪裁容器的 scrollLeft。
+   原因：以前靠 transform / left 把整章「搬」到可见区，当前这一栏在**布局坐标**里
+   仍在 x ≈ -N×页宽 处。Chromium 有一部分选区判定走的是布局坐标，于是把「可见区
+   最左边」当成内容开头 —— 表现就是首行往右拖，选区从栏首一路拉过来。
+   改用真正的滚动偏移后，当前栏在布局上就位于可见位置，选区判定不再错位。
+   滚不动（浏览器不支持 / 宽度没铺开）就退回 left，保证不会白屏。 */
+function pageClip() {
+  return (R.flow && R.flow.parentNode && R.flow.parentNode.dataset &&
+          R.flow.parentNode.dataset.clip === '1') ? R.flow.parentNode : null;
+}
+
+function offsetFlow(flow, clip, animate) {
+  if (!flow || !clip) return;
+  const target = (R.pageTops && R.pageTops.length)
+    ? R.pageTops[Math.max(0, Math.min(R.pageTops.length - 1, R.pi))]
+    : R.pi * R.pageH;
+  if (animate) {
+    try { clip.scrollTo({ top: target, behavior: 'smooth' }); }
+    catch (e) { clip.scrollTop = target; }
+  } else {
+    clip.scrollTop = target;
+  }
+}
+
 function applyPage(animate) {
   if (!R.flow) return;
-  R.flow.style.transition = animate ? 'transform .3s cubic-bezier(.22,.7,.3,1)' : 'none';
-  R.flow.style.transform = 'translate3d(' + (-R.pi * R.pageW) + 'px,0,0)';
+  offsetFlow(R.flow, pageClip(), animate);
 }
 
 /* 立体翻页：旧页绕书脊转走（或新页转进来），底下那页提前铺好 */
 function animateBookFlip(dir) {
   const stage = $('#stage');
   const oldWrap = stage.querySelector('.flowwrap');
-  if (!oldWrap) return;
-  const made = makeFlow(R.book.chapters[R.ci].html, R.pageW, R.pageH);
-  applyHighlights(made.flow);
-  made.flow.style.transition = 'none';
-  made.flow.style.transform = 'translate3d(' + (-R.pi * R.pageW) + 'px,0,0)';
+  if (!oldWrap || !R.flow) return;
+  if (R.flipping) { applyPage(false); return; }   // 上一次还没收尾，直接跳，别叠加
+
+  // ── 做第二层 ───────────────────────────────────────────────
+  // 旧实现每次翻页都用 makeFlow() 把整章 HTML 重新解析一遍；其实只需要复制当前
+  // 正文节点、改一下滚动位置就够了。cloneNode 更快，而且已有的高亮标记会一起带过来。
+  const wrap = document.createElement('div');
+  wrap.className = 'flowwrap';
+  const clip = document.createElement('div');
+  clip.className = 'flowclip';
+  clip.dataset.clip = '1';
+  clip.style.width = R.pageW + 'px';
+  clip.style.height = R.pageH + 'px';
+  const flow = R.flow.cloneNode(true);
+  flow.style.width = R.pageW + 'px';
+  clip.appendChild(flow);
+  wrap.appendChild(clip);
+
   R.flipping = true;
+  stage.classList.add('flipping');   // 透视只在这 0.5 秒开着（平时关掉，选字才正常）
+
+  const target = (R.pageTops && R.pageTops.length)
+    ? R.pageTops[Math.max(0, Math.min(R.pageTops.length - 1, R.pi))]
+    : R.pi * R.pageH;
+
+  const finish = function (self, other) {
+    other.remove();
+    self.classList.remove('flip-page', 'flip-in', 'flip-under');
+    R.flow = flow;
+    R.flipping = false;
+    stage.classList.remove('flipping');
+  };
 
   if (dir > 0) {
-    stage.insertBefore(made.wrap, oldWrap);
+    // 往后翻：新页先铺在底下，当前页像真纸一样绕书脊转走
+    stage.insertBefore(wrap, oldWrap);
+    clip.scrollTop = target;
+    wrap.classList.add('flip-under');            // 承受下方投影
     oldWrap.classList.add('flip-page', 'flip-out');
-    setTimeout(function () {
-      oldWrap.remove();
-      R.flow = made.flow;
-      R.flipping = false;
-    }, 520);
+    setTimeout(function () { finish(wrap, oldWrap); }, 560);
   } else {
-    stage.appendChild(made.wrap);
-    made.wrap.classList.add('flip-page', 'flip-in');
-    oldWrap.style.transform = 'none';
-    setTimeout(function () {
-      oldWrap.remove();
-      made.wrap.classList.remove('flip-page', 'flip-in');
-      R.flow = made.flow;
-      R.flipping = false;
-    }, 520);
+    // 往前翻：当前页留在底下，上一页从右侧转回来
+    stage.appendChild(wrap);
+    clip.scrollTop = target;
+    wrap.classList.add('flip-page', 'flip-in');
+    oldWrap.classList.add('flip-under');
+    setTimeout(function () { finish(wrap, oldWrap); }, 560);
   }
 }
 
 function turn(dir) {
+  hideSelBar();
   if (T.on && !T.paused && !T.internal) onUserPageChange();
   if (!R.book || R.flipping) return;
   if (R.mode === 'scroll') {
@@ -994,6 +1112,8 @@ function gotoRatio(ratio) {
 /* ---------------- 划线批注 ---------------- */
 const BLOCK_SEL = 'p,h1,h2,h3,blockquote,li,pre';
 let selBar = null, selState = null, selTimer = null;
+let lastGoodSel = null;    // 上一次「在可见页内」的正常选区（用于回滚）
+let selGuardSkipAt = 0;    // 点「全选」后短暂放行，避免被回滚误伤
 
 function saveNotesLocal() {
   if (!R.book) return;
@@ -1053,7 +1173,10 @@ function hideSelBar() {
 }
 
 function checkSelection() {
-  return;  // 交给系统选字菜单（复制/分享/全选/翻译）
+  // 2026-11-27 分页重构后，系统选字条已经稳定（不再出现「拖完把手就消失」），
+  // 自绘那条反而会挡住手指划过、导致页面错乱，所以彻底停用。
+  hideSelBar();
+  return;
   if (!R.book || !R.flow) { hideSelBar(); return; }
   const sel = window.getSelection();
   if (!sel || sel.isCollapsed || sel.rangeCount === 0) { hideSelBar(); return; }
@@ -1061,8 +1184,48 @@ function checkSelection() {
   if (!R.flow.contains(range.startContainer) || !R.flow.contains(range.endContainer)) { hideSelBar(); return; }
   const text = sel.toString().replace(/\s+/g, ' ').trim();
   if (!text) { hideSelBar(); return; }
+
+  lastGoodSel = { text: text, range: range.cloneRange() };
+
   selState = { text: text, range: range.cloneRange() };
-  showSelBar(range.getBoundingClientRect());
+  const rect = range.getBoundingClientRect();
+  if (selBar && document.body.contains(selBar)) placeSelBar(rect);
+  else showSelBar(rect);
+}
+
+/* ---------- 触摸期间把选字条让开 ----------
+   条子压在文字上方，拖抓手的路径经过它时，触摸会被这个 DOM 元素吃掉，
+   原生选字层收不到移动信号 —— 表现就是「抓手卡一下」。所以只要手指落在
+   条子以外的地方，就把条子藏起来（并让 pointer-events 失效）；松手再显示。 */
+document.addEventListener('pointerdown', function (ev) {
+  if (!selBar) return;
+  if (ev.target && ev.target.closest && ev.target.closest('.sel-bar')) return;  // 点条子本身不算
+  selBar.style.opacity = '0';
+  selBar.style.pointerEvents = 'none';
+}, true);
+
+document.addEventListener('pointerup', function () {
+  if (!selBar) return;
+  selBar.style.opacity = '';
+  selBar.style.pointerEvents = '';
+}, true);
+
+document.addEventListener('pointercancel', function () {
+  if (!selBar) return;
+  selBar.style.opacity = '';
+  selBar.style.pointerEvents = '';
+}, true);
+
+/* 把条子放到选区下方；太靠底就翻到上方 */
+function placeSelBar(rect) {
+  if (!selBar) return;
+  const w = selBar.offsetWidth, h = selBar.offsetHeight;
+  let left = rect.left + rect.width / 2 - w / 2;
+  left = Math.max(10, Math.min(window.innerWidth - w - 10, left));
+  let top = rect.bottom + 30;      // 离选区远一点，别压住原生抓手
+  if (top + h > window.innerHeight - 110) top = Math.max(8, rect.top - h - 30);
+  selBar.style.left = left + 'px';
+  selBar.style.top = top + 'px';
 }
 
 function showSelBar(rect) {
@@ -1070,38 +1233,80 @@ function showSelBar(rect) {
   const bar = document.createElement('div');
   bar.className = 'sel-bar';
   bar.innerHTML =
-    '<button class="dot" data-color="#ffe066" style="background:#ffe066"></button>' +
-    '<button class="dot" data-color="#a8e6a3" style="background:#a8e6a3"></button>' +
-    '<button class="dot" data-color="#9fd4ff" style="background:#9fd4ff"></button>' +
-    '<button class="dot" data-color="#ffb3c1" style="background:#ffb3c1"></button>' +
-    '<button data-act="note">写想法</button>' +
-    '<button data-act="copy">复制</button>';
+    '<button data-act="copy">复制</button>' +
+    '<button data-act="all">全选</button>' +
+    '<button data-act="close">✕</button>';
   document.body.appendChild(bar);
-  const w = bar.offsetWidth, h = bar.offsetHeight;
-  let left = rect.left + rect.width / 2 - w / 2;
-  left = Math.max(10, Math.min(window.innerWidth - w - 10, left));
-  // 优先放在选区下方（系统选字菜单一般在选区上方），避免被它挡住
-  let top = rect.bottom + 12;
-  if (top + h > window.innerHeight - 120) top = Math.max(8, rect.top - h - 12);
-  bar.style.left = left + 'px';
-  bar.style.top = top + 'px';
   selBar = bar;
+  placeSelBar(rect);
 
   bar.addEventListener('click', async function (ev) {
     const b = ev.target.closest('button');
     if (!b) return;
     if (b.dataset.color) { await applyNote(b.dataset.color, ''); return; }
     if (b.dataset.act === 'copy') {
+      const txt = (selState && selState.text) || '';
+      if (!txt) { toast('没有选中内容'); return; }
+      let ok = false, detail = '';
+      // 首选原生剪贴板（页面是 file:// 源，navigator.clipboard 会被拒）
+      if (hasBridge && AndroidBridge.copyText) {
+        try {
+          const r = String(AndroidBridge.copyText(txt));
+          if (r === 'ok') {                       // 老版本桥：没有回读，但确实写了
+            ok = true; detail = String(txt.length);
+          } else if (r.indexOf('ok:') === 0) {
+            ok = true;
+            detail = r.split(':')[1] || '';
+            if (r.indexOf('unverified') > 0) detail += '（未能回读确认）';
+          } else {
+            detail = r.replace(/^ERR:/, '');
+          }
+        } catch (e) { detail = String(e.message || e); }
+      }
+      if (!ok) {
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(txt); ok = true;
+          } else {
+            const ta = document.createElement('textarea');
+            ta.value = txt;
+            ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0';
+            document.body.appendChild(ta);
+            ta.select();
+            ok = document.execCommand('copy');
+            ta.remove();
+          }
+        } catch (e) { ok = false; }
+      }
+      toast(ok ? ('已复制 ' + detail + ' 字') : ('复制失败：' + (detail || '未知原因')), ok ? 2000 : 4000);
+      if (ok) {
+        try { window.getSelection().removeAllRanges(); } catch (e) {}
+        hideSelBar();
+      }
+    } else if (b.dataset.act === 'prev' || b.dataset.act === 'next') {
+      // 用 Selection.modify 逐个字符伸缩选区。
+      // 原生抓手在这套「整章多列 + 大位移平移」的布局里不可靠（往右拖会失效、
+      // 甚至跳回章节开头），这条路完全不碰抓手，任何机型都能用。
       try {
-        if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(selState.text);
-        else { const ta = document.createElement('textarea'); ta.value = selState.text; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); }
-        toast('已复制');
-      } catch (e) { toast('复制失败'); }
+        const sel = window.getSelection();
+        if (sel && sel.rangeCount) {
+          sel.modify('extend', b.dataset.act === 'next' ? 'forward' : 'backward', 'character');
+        }
+      } catch (e) {}
+      setTimeout(checkSelection, 0);
+    } else if (b.dataset.act === 'all') {
+      selGuardSkipAt = Date.now();   // 全选会让起点跑到屏幕外，这是合法的，别被回滚
+      lastGoodSel = null;
+      try {
+        const r = document.createRange();
+        r.selectNodeContents(R.flow);
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(r);
+      } catch (e) {}
+    } else if (b.dataset.act === 'close') {
+      try { window.getSelection().removeAllRanges(); } catch (e) {}
       hideSelBar();
-    } else if (b.dataset.act === 'note') {
-      const t = await uiPrompt({ title: '写点想法', placeholder: '这句话让你想到什么？' });
-      if (t === null) return;
-      await applyNote('#ffe066', t);
     }
   });
 }
@@ -1580,7 +1785,10 @@ function ttsSplitSentences(ci) {
 /* 把句子合并成约 60 字的片段（微软对长文本敏感，插件也是小段合成）：一句一请求太频繁，句间会停顿 */
 /* 去掉全角括号里的拼音注音，例如（tuó）（shàn）；英文括号不动 */
 function stripPinyin(t) {
-  return String(t || '').replace(/（[A-Za-zÀ-ÖØ-öø-ÿĀ-ž\s]{1,12}）/g, '');
+  // 注意：拼音三声的 ǎǐǒǔǖǘǚǜ 在「拉丁扩展 B」(U+0180–U+024F)，
+  // 原来的范围只到 U+017E，所以（pǐ）（ǎ）（nǚ）这类全都没被清掉、照样被念出来。
+  // 现在覆盖 Latin-1 字母 + 扩展 A + 扩展 B + 扩展附加，全角括号内的纯拉丁内容一律去掉。
+  return String(t || '').replace(/（[A-Za-z\u00C0-\u024F\u1E00-\u1EFF\s]{1,12}）/g, '');
 }
 
 /* 按引擎决定合成粒度：
@@ -1595,11 +1803,14 @@ function ttsMergeChunks(list) {
   let cur = null;
   list.forEach(function (s) {
     if (!cur || cur.bi !== s.bi || (cur.text.length + s.text.length) > 120) {
-      cur = { ci: s.ci, bi: s.bi, off: s.off, len: s.len, text: s.text, sents: [{ off: s.off, len: s.len, text: s.text }] };
+      cur = { ci: s.ci, bi: s.bi, off: s.off, len: s.len, end: s.off + s.len, text: s.text, sents: [{ off: s.off, len: s.len, text: s.text }] };
       out.push(cur);
     } else {
       cur.text += s.text;
       cur.len += s.len;
+      // end 单独记「最后一句的真实结尾偏移」：len 是各句去掉空白后的长度和，
+      // 用它算结尾会比真实位置偏前，导致这段被判成在上一页结束。
+      cur.end = s.off + s.len;
       cur.sents.push({ off: s.off, len: s.len, text: s.text });
     }
   });
@@ -1607,8 +1818,51 @@ function ttsMergeChunks(list) {
 }
 
 function ttsBlocks() {
-  const st = $('#stage');
-  return Array.from(st.querySelectorAll('p,h1,h2,h3,blockquote,li,pre'));
+  // 只取「当前这一份」正文：翻页动画期间 stage 里会同时存在新旧两个 wrap，
+  // 直接查 stage 会拿到双份块，索引错位、页码测量也会串到旧的那份上。
+  let root = R.flow;
+  if (!root) root = $('#stage').querySelector('.scroll-page') || $('#stage');
+  return Array.from(root.querySelectorAll('p,h1,h2,h3,blockquote,li,pre'));
+}
+
+/* 块内偏移 → 文字节点内的位置 */
+function textPosAt(el, off) {
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  let acc = 0;
+  while (walker.nextNode()) {
+    const n = walker.currentNode;
+    if (acc + n.length > off) return { node: n, i: Math.max(0, Math.min(n.length, off - acc)) };
+    acc += n.length;
+  }
+  return null;
+}
+
+/* 某个字「自己」的矩形顶部。
+   ⚠️ 以前这里用折叠光标（collapse 的 Range）去量，遇到**段内软换行**的行首时，
+   Chromium 会把光标位置报在上一行末尾（换行点本身是二义的）——于是本页第一个字
+   被判到上一页：既漏读，又变成上一页多读出来的那一个。
+   段首（硬换行）没有二义，所以「第一行是段落开头时一切正常」。
+   现在改成量这个字本身的框：字块不可能跨行，没有二义。 */
+function charTopAt(el, off) {
+  const p = textPosAt(el, off);
+  if (!p) return null;
+  let a = p.i, b = p.i + 1;
+  if (b > p.node.length) { a = Math.max(0, p.i - 1); b = p.i; }
+  if (b <= a) return null;
+  const r = document.createRange();
+  r.setStart(p.node, a);
+  r.setEnd(p.node, b);
+  const rects = r.getClientRects();
+  if (!rects.length) return null;
+  return rects[0].top;
+}
+
+/* 某个块内偏移落在第几页 */
+function pageAtOffset(el, off) {
+  const top = charTopAt(el, off);
+  if (top === null) return 0;
+  const base = R.flow ? R.flow.getBoundingClientRect() : $('#stage').getBoundingClientRect();
+  return pageOfOffset(top - base.top);
 }
 
 function ttsPageOf(s) {
@@ -1616,11 +1870,151 @@ function ttsPageOf(s) {
   const blocks = ttsBlocks();
   const el = blocks[s.bi];
   if (!el) return 0;
-  const r = rangeAtOffset(el, s.off);
-  if (!r) return 0;
-  const rect = r.getBoundingClientRect();
-  const base = R.flow ? R.flow.getBoundingClientRect() : $('#stage').getBoundingClientRect();
-  return Math.max(0, Math.min(Math.max(0, R.pages - 1), Math.floor((rect.left - base.left) / R.pageW)));
+  return pageAtOffset(el, s.off);
+}
+
+/* 把「起点在更前面的页、尾巴伸进本页」的片段，裁到本页第一个字 */
+function ttsTrimToPage(s, pi) {
+  const blocks = ttsBlocks();
+  const el = blocks[s.bi];
+  if (!el || !s.len) return null;
+  if (pageAtOffset(el, s.off) >= pi) return null;      // 本来就从本页起，不用裁
+  let lo = s.off, hi = s.off + s.len - 1, cut = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (pageAtOffset(el, mid) < pi) lo = mid + 1;
+    else { cut = mid; hi = mid - 1; }
+  }
+  if (cut <= s.off) return null;
+  const endOff = s.end || (s.off + s.len);
+  if (cut >= endOff) return null;
+  // 必须从「源码文本」里切：s.text 是各句去掉空白后的拼接串，和源码偏移对不上，
+  // 用偏移差直接切 s.text 会多跳几个字（表现为「从本页第二个字开始念」）。
+  const src = el.textContent || '';
+  const newText = src.slice(cut, endOff);
+  if (!newText.trim()) return null;
+  const skip = cut - s.off;
+  const out = Object.assign({}, s, {
+    off: cut,
+    len: endOff - cut,
+    end: endOff,
+    text: newText
+  });
+  if (s.sents && s.sents.length) {
+    out.sents = [];
+    let acc = 0;
+    s.sents.forEach(function (sn) {
+      const a = acc, b = acc + sn.text.length;
+      acc = b;
+      if (b <= skip) return;
+      if (a >= skip) { out.sents.push(sn); return; }
+      const k = skip - a;
+      out.sents.push({ off: sn.off + k, len: Math.max(1, sn.len - k), text: sn.text.slice(k) });
+    });
+  }
+  return out;
+}
+
+/* 缓存键：用「块序号_起始偏移_长度」标识一个片段。
+   ⚠️ 以前缓存是按 T.list 的下标做键的。整章一个列表时没问题，
+   但翻页模式现在**每页重建列表**，下标 0 在每页都指不同内容，
+   于是会播出别的页缓存下来的音频。改成按内容做键就彻底不会串。 */
+function chunkKey(c) {
+  return c ? (c.bi + '_' + c.off + '_' + c.len) : '';
+}
+
+/* ============================================================
+   翻页模式的朗读：直接按「本页的文字范围」切块
+   ------------------------------------------------------------
+   以前是「整章切段 → 事后把段对齐到页码」，精度全靠推断，
+   于是出现「从上一页末尾开始」「差一个字」这些不稳定现象。
+   现在改成：先算出本页覆盖的字符区间，再在区间内切块 —— 天然精确。
+   ============================================================ */
+function pageTextParts(pi) {
+  const blocks = ttsBlocks();
+  const out = [];
+  const n = blocks.length;
+  if (!n) return out;
+  // 块是按文档顺序的，页码单调不减 → 先二分找到第一个「结尾到达本页」的块
+  let lo = 0, hi = n - 1, first = n;
+  while (lo <= hi) {
+    const m = (lo + hi) >> 1;
+    const el = blocks[m];
+    const total = (el.textContent || '').length;
+    if (!total) { lo = m + 1; continue; }
+    if (pageAtOffset(el, total - 1) < pi) lo = m + 1;
+    else { first = m; hi = m - 1; }
+  }
+  for (let bi = first; bi < n; bi++) {
+    const el = blocks[bi];
+    const src = el.textContent || '';
+    const total = src.length;
+    if (!total) continue;
+    if (pageAtOffset(el, 0) > pi) break;          // 这一整块都在后面的页
+    // 块内二分：第一个落在本页（或更后）的字符
+    let a = total;
+    { let l = 0, r = total - 1, c = -1;
+      while (l <= r) { const m = (l + r) >> 1;
+        if (pageAtOffset(el, m) < pi) l = m + 1; else { c = m; r = m - 1; } }
+      if (c >= 0) a = c; }
+    if (a >= total) continue;
+    // 第一个落在本页之后的字符 = 本块在本页的结束位置
+    let b = total;
+    { let l = 0, r = total - 1, c = -1;
+      while (l <= r) { const m = (l + r) >> 1;
+        if (pageAtOffset(el, m) > pi) { c = m; r = m - 1; } else l = m + 1; }
+      if (c >= 0) b = c; }
+    if (b <= a) continue;
+    out.push({ bi: bi, off: a, text: src.slice(a, b) });
+  }
+  return out;
+}
+
+function ttsBuildPageList(pi) {
+  const out = [];
+  pageTextParts(pi).forEach(function (p) {
+    let rest = p.text, used = 0;
+    while (rest.length) {
+      let cut = Math.min(120, rest.length);
+      if (cut < rest.length) {
+        const seg = rest.slice(0, cut);
+        const at = Math.max(seg.lastIndexOf('。'), seg.lastIndexOf('！'), seg.lastIndexOf('？'),
+                            seg.lastIndexOf('；'), seg.lastIndexOf('，'));
+        if (at >= 30) cut = at + 1;
+      }
+      const piece = rest.slice(0, cut);
+      const lead = piece.length - piece.replace(/^\s+/, '').length;
+      const trimmed = piece.trim();
+      if (trimmed) {
+        const off = p.off + used + lead;
+        out.push({
+          ci: R.ci, bi: p.bi, off: off, len: trimmed.length,
+          end: p.off + used + piece.length, text: trimmed,
+          sents: [{ off: off, len: trimmed.length, text: trimmed }]
+        });
+      }
+      used += cut;
+      rest = rest.slice(cut);
+    }
+  });
+  return out;
+}
+
+/* 给定页码，找出应从第几段开始念（并把跨页的那段裁到页首） */
+function ttsIndexForPage(pi) {
+  if (settings.mode !== 'page') return 0;   // 上下滚动：从章首开始
+  const L = T.list;
+  if (!L || !L.length) return 0;
+  let lo = 0, hi = L.length - 1, ans = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (ttsPageOfEnd(L[mid]) < pi) lo = mid + 1;
+    else { ans = mid; hi = mid - 1; }
+  }
+  if (ans < 0) return 0;
+  const trimmed = ttsTrimToPage(L[ans], pi);
+  if (trimmed) L[ans] = trimmed;
+  return ans;
 }
 
 function ttsPageOfEnd(s) {
@@ -1628,12 +2022,8 @@ function ttsPageOfEnd(s) {
   const blocks = ttsBlocks();
   const el = blocks[s.bi];
   if (!el) return 0;
-  const endOff = Math.max(0, (s.off || 0) + (s.len || 0) - 1);
-  const r = rangeAtOffset(el, endOff);
-  if (!r) return 0;
-  const rect = r.getBoundingClientRect();
-  const base = R.flow ? R.flow.getBoundingClientRect() : $('#stage').getBoundingClientRect();
-  return Math.max(0, Math.min(Math.max(0, R.pages - 1), Math.floor((rect.left - base.left) / R.pageW)));
+  const endOff = Math.max(0, ((s.end || ((s.off || 0) + (s.len || 0))) - 1));
+  return pageAtOffset(el, endOff);
 }
 
 /* 播放进度 → 当前句（高亮只标这一句） */
@@ -1712,10 +2102,9 @@ function ttsFollowSentence(chunk) {
         const tr = trimBoth(cw.text || '', cw.len || 1);
         T.curSent = { bi: chunk.bi, off: chunk.off + key + tr.a, len: tr.len };
         ttsMark(T.curSent);
-        if (settings.mode === "page") {
-          const pg = ttsPageOf(T.curSent);
-          if (pg >= 0 && pg !== R.pi) { R.pi = pg; applyPage(true); updateFoot(); updateProgressUI(); updateMarkBtn(); }
-        }
+        // 翻页模式下这里不再按「当前句」校正页码：每页的朗读列表本来就只含本页文字，
+        // 它不可能跳到别的页；再校正只会跟翻页动画抢滚动位置，造成「读的对、显示不对」。
+        // 翻页统一由 ttsNextPage → alignPageToReading 负责。
       }
       T.follow = setTimeout(tick, 250);
       return;
@@ -1735,15 +2124,7 @@ function ttsFollowSentence(chunk) {
         const tr2 = trimBoth(cur.text || '', cur.len || 1);
         T.curSent = { bi: chunk.bi, off: cur.off + tr2.a, len: tr2.len };
         ttsMark(T.curSent);
-        // 念到这一句时若已跨页 → 立刻翻页（和华为阅读一样，按句翻）
-        if (settings.mode === 'page') {
-          const pg = ttsPageOf(T.curSent);
-          if (pg >= 0 && pg !== R.pi) {
-            R.pi = pg;
-            applyPage(true);
-            updateFoot(); updateProgressUI(); updateMarkBtn();
-          }
-        }
+        // 同上：翻页交给 ttsNextPage，这里不抢滚动位置。
       }
     }
     T.follow = setTimeout(tick, 400);
@@ -1797,31 +2178,64 @@ function ttsUpdateBar() {
 }
 
 function ttsSpeakCurrent() {
-  if (T.cache && Object.keys(T.cache).length > 6) {
-    Object.keys(T.cache).forEach(function (k) {
-      if (parseInt(k, 10) < T.si - 1) delete T.cache[k];
-    });
+  if (T.cache) {
+    const ck = Object.keys(T.cache);
+    if (ck.length > 14) {
+      // 键不再是下标，按插入顺序丢掉最旧的（正在合成的不丢）
+      ck.slice(0, ck.length - 14).forEach(function (k) {
+        if (T.cache[k] && !T.cache[k].pending) delete T.cache[k];
+      });
+    }
   }
   if (!T.on) return;
   let s = T.list[T.si];
-  if (!s) { ttsNextChapter(); return; }
+  if (!s) {
+    if (settings.mode === 'page' && R.pi < R.pages - 1) { ttsNextPage(); return; }
+    ttsNextChapter();
+    return;
+  }
   if (settings.mode === 'page') {
     const pg = ttsPageOf(s);
     if (pg !== R.pi) {
+      const step = pg - R.pi;
       R.pi = pg;
-      applyPage(true);
+      // 和手动翻页保持一致：单页步进用立体翻页，跨多页才用直接跳。
+      // （以前一律 applyPage(true)，表现是「向上滚动一页」，观感和手动翻页不一致）
+      if (settings.flip === 'book' && Math.abs(step) === 1) animateBookFlip(step > 0 ? 1 : -1);
+      else applyPage(true);
       updateFoot(); updateProgressUI(); updateMarkBtn();
     }
   } else {
+    // 滚动模式：滚到「这一句」的位置，而不是整段。
+    // 用 scrollIntoView 是对整个 <p> 居中——TXT 小说整章常是一大段，
+    // 那一段的中心就是章节正中间，于是每次都跳到章节中部。
     try {
       const blocks = ttsBlocks();
       const el = blocks[s.bi];
-      if (el) el.scrollIntoView({ block: 'center' });
+      const stage = $('#stage');
+      if (el && stage) {
+        const r = rangeAtOffset(el, s.off);
+        const box = (r && r.getBoundingClientRect) ? r.getBoundingClientRect() : null;
+        const stRect = stage.getBoundingClientRect();
+        if (box && box.top >= stRect.top - 4 && box.top <= stRect.bottom - 80) {
+          // 已经在可视区内，不打扰
+        } else if (box) {
+          const target = stage.scrollTop + (box.top - stRect.top) - stage.clientHeight * 0.3;
+          stage.scrollTo({ top: Math.max(0, target), behavior: 'smooth' });
+        }
+      }
     } catch (e) {}
   }
   s = Object.assign({}, s, { text: stripPinyin(s.text) });
   WORD_TEXT = s.text; WORD_TIMING = [];
+  // 加高亮要拆旧标、套新标，都是在当前位置上方改 DOM；即便关了滚动锚定，
+  // 某些内核仍会顺手挪一下 scrollTop。这里量一次、被挪了就摆回去。
+  const _clip = (settings.mode === 'page') ? pageClip() : null;
+  const _keepTop = _clip ? _clip.scrollTop : null;
   ttsMark(s);
+  if (_clip && _keepTop !== null && Math.abs(_clip.scrollTop - _keepTop) > 1) {
+    _clip.scrollTop = _keepTop;
+  }
   T.paused = false;
   setTtsPlaying(true);
   ttsUpdateBar();
@@ -1832,12 +2246,12 @@ function ttsSpeakCurrent() {
     T.engine = 'edge';
     ttsPill('合成中…', 0);
     ttsWatchdog();
-    const idx = T.si;
-    const hit = T.cache[idx];
+    const ck = chunkKey(s);
+    const hit = T.cache[ck];
     if (hit && hit.path) {
       WORD_TEXT = s.text; WORD_TIMING = [];
       if (hit.meta) takeWordMeta(hit.meta);
-      delete T.cache[idx];
+      delete T.cache[ck];
       clearTimeout(T.watch);
       ttsPill('播放中', 1500);
       try { AndroidBridge.playFile(hit.path, 1); } catch (e) { ttsFallback(s, ''); }
@@ -1848,7 +2262,7 @@ function ttsSpeakCurrent() {
     }
     appLog('READ dispatch len=' + s.text.length + ' rate=' + T.rate + ' voice=' + cfg.edgeVoice);
     setTimeout(ttsPrefetch, 300);   // 当前段在合成时，提前备下一段
-    edgeSynth(s.text, cfg.edgeVoice, T.rate, 'read').catch(function (e) {
+    edgeSynth(s.text, cfg.edgeVoice, T.rate, 'read@' + ck).catch(function (e) {
       appLog('READ dispatch FAIL ' + (e.message || e));
       ttsFallback(s, 'Edge 令牌失败：' + (e.message || e));
     });
@@ -1863,13 +2277,14 @@ function ttsFallback(s, why) {
   if (cfg.thirdOn && cfg.thirdUrl && cfg.thirdKey && typeof AndroidBridge !== 'undefined') {
     T.engine = 'third';
     if (why) appendStatus(why, 'bad');
+    const rk = 'read@' + chunkKey(s);   // 和 Edge 共用同一个回调分支（按内容核对）
     if (cfg.provider === 'minimax') {
-      try { AndroidBridge.httpPostMiniMax(cfg.thirdUrl, cfg.groupId, cfg.thirdKey, cfg.thirdModel, cfg.thirdVoice, s.text, T.rate, 'read'); } catch (e) { ttsSystemSpeak(s); }
+      try { AndroidBridge.httpPostMiniMax(cfg.thirdUrl, cfg.groupId, cfg.thirdKey, cfg.thirdModel, cfg.thirdVoice, s.text, T.rate, rk); } catch (e) { ttsSystemSpeak(s); }
     } else {
       try {
         const headers = { 'Authorization': 'Bearer ' + cfg.thirdKey };
         const body = JSON.stringify({ model: cfg.thirdModel || 'tts-1', input: s.text, voice: cfg.thirdVoice || 'alloy' });
-        AndroidBridge.httpPostAudio(ttsSpeechUrl(cfg.thirdUrl), JSON.stringify(headers), body, 'read');
+        AndroidBridge.httpPostAudio(ttsSpeechUrl(cfg.thirdUrl), JSON.stringify(headers), body, rk);
       } catch (e) { ttsSystemSpeak(s); }
     }
     return;
@@ -1893,6 +2308,50 @@ function ttsSystemSpeak(s) {
   catch (e) { toast('朗读失败：' + (e.message || e)); stopReading(); }
 }
 
+/* 把「本页第一个字」精确对齐到剪裁区顶部。
+   ------------------------------------------------------------------
+   朗读的定位（按页切块）和页面的显示（scrollTop = pageTops[pi]）本来是两套
+   独立计算：pageTops 只在章节排版时算一次，之后只要排版有极微小的变化就过期，
+   加上 ttsFollowSentence 的轮询还会按「当前句」再调一次位置——两边一旦有偏差，
+   就会出现「读的内容对、显示不对」，手动回翻一页再翻回来才重新对齐。
+   这里改成：翻页后直接用**驱动朗读的同一份数据**去对齐显示，
+   两边同源，物理上不可能再分叉。 */
+function alignPageToReading() {
+  if (settings.mode !== 'page' || !T.list || !T.list.length) return;
+  const clip = pageClip();
+  if (!clip || !R.flow) return;
+  const f = T.list[0];
+  const blocks = ttsBlocks();
+  const el = blocks[f.bi];
+  if (!el) return;
+  const top = charTopAt(el, f.off);
+  if (top === null) return;
+  const clipTop = clip.getBoundingClientRect().top;
+  const dx = top - clipTop;          // 正数=这个字现在压在顶部下方，需要往下滚
+  if (Math.abs(dx) > 1) clip.scrollTop = Math.max(0, clip.scrollTop + dx);
+}
+
+/* 念完本页 → 翻到下一页并重建本页列表 */
+function ttsNextPage() {
+  if (!T.on || !R.book) { stopReading(); return; }
+  if (R.pi >= R.pages - 1) { ttsNextChapter(); return; }
+  R.pi += 1;
+  const useFlip = (settings.flip === 'book');
+  if (useFlip) animateBookFlip(1); else applyPage(true);
+  updateFoot(); updateProgressUI(); updateMarkBtn();
+  saveProgress();
+  // 立体翻页要等 520ms 收尾、R.flow 才指向新页，必须等它完成再按新页切块
+  const wait = useFlip ? 560 : 160;
+  setTimeout(function () {
+    if (!T.on) return;
+    T.list = ttsBuildPageList(R.pi);
+    T.si = 0;
+    if (!T.list.length) { ttsNextPage(); return; }   // 空页直接跳过
+    alignPageToReading();                            // 显示对齐到朗读起点
+    ttsSpeakCurrent();
+  }, wait);
+}
+
 function ttsNextChapter() {
   if (!R.book) { stopReading(); return; }
   if (R.ci + 1 >= R.book.chapters.length) { toast('全书读完了'); stopReading(); return; }
@@ -1903,7 +2362,7 @@ function ttsNextChapter() {
   saveProgress();
   T.ci = R.ci;
   T.si = 0;
-  T.list = ttsBuildList(R.ci);
+  T.list = (settings.mode === 'page') ? ttsBuildPageList(R.pi) : ttsBuildList(R.ci);
   ttsSpeakCurrent();
 }
 
@@ -1920,15 +2379,9 @@ function onUserPageChange() {
 /* 从当前页第一句重新锚定 */
 function ttsResumeFromPage() {
   T.ci = R.ci;
-  T.list = ttsBuildList(R.ci);
+  T.list = (settings.mode === 'page') ? ttsBuildPageList(R.pi) : ttsBuildList(R.ci);
   if (!T.list.length) { stopReading(); return; }
-  let lo = 0, hi = T.list.length - 1, ans = 0;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    if (ttsPageOf(T.list[mid]) < R.pi) lo = mid + 1;
-    else { ans = mid; hi = mid - 1; }
-  }
-  T.si = ans;
+  T.si = ttsIndexForPage(R.pi);
   T.paused = false;
   T.reanchor = false;
   ttsSpeakCurrent();
@@ -1948,16 +2401,10 @@ function startReading() {
   T.rate = cfg.rate || 1.0;
   try { if (cfg.sysVoice) AndroidBridge.ttsSetVoice(cfg.sysVoice); } catch (e) {}
   T.ci = R.ci;
-  T.list = ttsBuildList(R.ci);
+  T.list = (settings.mode === 'page') ? ttsBuildPageList(R.pi) : ttsBuildList(R.ci);
   if (!T.list.length) { toast('这一章没有可读的文字'); stopReading(); return; }
   // 从当前页的第一句开始
-  let lo = 0, hi = T.list.length - 1, ans = 0;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    if (ttsPageOf(T.list[mid]) < R.pi) lo = mid + 1;
-    else { ans = mid; hi = mid - 1; }
-  }
-  T.si = ans;
+  T.si = ttsIndexForPage(R.pi);
   $('#reader').classList.add('tts-on');
   try { if (ttsCfg().bgPlay) AndroidBridge.startBg(R.book ? R.book.title : ''); } catch (e) {}
   ttsUpdateBar();
@@ -2224,12 +2671,18 @@ function ttsPrefetch() {
   if (!T.on || T.engine !== 'edge') return;
   const cfg = ttsLive(ttsCfg());
   if (!cfg.edgeOn) return;
-  for (let d = 1; d <= 2; d++) {
-    const ni = T.si + d;
-    const nc = T.list[ni];
-    if (!nc || T.cache[ni]) continue;
-    T.cache[ni] = { pending: true };
-    edgeSynth(nc.text, cfg.edgeVoice, T.rate, 'pf@' + ni).catch(function () { delete T.cache[ni]; });
+  // 翻页模式：一页约 300~400 字 ≈ 3~4 段，预取 2 段只够半页，翻页会断音。
+  // 扩到 8 段（约 2 页），保证下一页已经合成好；滚动模式顺序播、不需要那么多。
+  const ahead = (settings.mode === 'page') ? 8 : 2;
+  for (let d = 1; d <= ahead; d++) {
+    const nc = T.list[T.si + d];
+    if (!nc) continue;
+    const ck = chunkKey(nc);
+    if (T.cache[ck]) continue;
+    T.cache[ck] = { pending: true };
+    // ⚠️ 这里必须和播放路径一样先 stripPinyin，否则缓存的音频里带着（pǐ）这种注音，
+    // 轮到这段时直接从缓存播放，拼音就被念出来了。
+    edgeSynth(stripPinyin(nc.text), cfg.edgeVoice, T.rate, 'pf@' + ck).catch(function () { delete T.cache[ck]; });
   }
 }
 
@@ -2284,42 +2737,31 @@ window.onMediaDone = function () {
 
 window.onAudio = function (cbId, path, status, meta) {
   if (typeof cbId === 'string' && cbId.indexOf('pf@') === 0) {
-    const i = parseInt(cbId.slice(3), 10);
-    if (path) T.cache[i] = { path: path, meta: meta || "" }; else delete T.cache[i];
+    const key = cbId.slice(3);
+    if (path) T.cache[key] = { path: path, meta: meta || "" }; else delete T.cache[key];
     return;
   }
   if (typeof cbId === 'string' && cbId.indexOf('read@') === 0) {
     if (!T.on) return;
-    const i = parseInt(cbId.slice(5), 10);
+    const key = cbId.slice(5);
     const cur = T.list[T.si];
-    if (i !== T.si) return;
+    // 用内容键核对：如果期间已经翻页/换段，这次结果就作废，
+    // 否则会拿上一段的音频去播当前段（表现为「念的是前面页的内容」）。
+    if (!cur || key !== chunkKey(cur)) return;
+    appLog('READ callback key=' + key + ' path=' + (path ? path.slice(-24) : '') + ' status=' + status);
     if (path) {
       clearTimeout(T.watch);
-      T.cache[i] = { path: path };
+      T.cache[key] = { path: path };
       ttsPill('播放中', 1500);
       try { AndroidBridge.playFile(path, 1); } catch (e) { ttsAdvanceOrFallback(cur); }
-    } else {
-      delete T.cache[i];
-      ttsPill('Edge 失败：' + String(status || '').slice(0, 40), 3000);
-      ttsAdvanceOrFallback(cur);
-    }
-    return;
-  }
-  if (cbId === 'read') {
-    appLog('READ callback path=' + (path ? path.slice(-24) : '') + ' status=' + status);
-    if (!T.on) return;
-    let s = T.list[T.si];
-    if (path) {
-      clearTimeout(T.watch);
-      ttsPill('播放中', 1500);
-      try { AndroidBridge.playFile(path, 1); } catch (e) { ttsAdvanceOrFallback(s); }
       T.curSent = null;
-      ttsFollowSentence(s);
+      ttsFollowSentence(cur);
       setTimeout(ttsPrefetch, 800);
     } else {
+      delete T.cache[key];
       window.__lastErr = 'Edge：' + String(status || '无返回');
       ttsPill(window.__lastErr, 15000);
-      ttsAdvanceOrFallback(s);
+      ttsAdvanceOrFallback(cur);
     }
     return;
   }
@@ -2649,7 +3091,7 @@ function jumpToHit(hit) {
   if (!r) return;
   const rect = r.getBoundingClientRect();
   const base = R.flow.getBoundingClientRect();
-  const page = Math.max(0, Math.min(R.pages - 1, Math.floor((rect.left - base.left) / R.pageW)));
+  const page = pageOfOffset(rect.top - base.top);
   R.pi = page;
   applyPage(false);
   updateFoot(); updateProgressUI(); updateMarkBtn();
@@ -3486,8 +3928,16 @@ function bindEvents() {
 
   document.addEventListener('selectionchange', function () {
     if (!$('#reader').classList.contains('active')) return;
+    // 同步记一笔：这次手势期间选区是否真的有内容。
+    // 不能等到 touchend 再问 getSelection() —— 拖动把手时选区会短暂塌缩，
+    // 恰好在那时松手就会被当成翻页滑动，把框选打断（表现为「快速操作时选区反了」
+    // 或者整页往回翻、复制到章节开头的一大段）。
+    try {
+      const sq = window.getSelection();
+      if (sq && sq.rangeCount > 0 && !sq.isCollapsed && String(sq)) selActiveAt = Date.now();
+    } catch (e) {}
     clearTimeout(selTimer);
-    selTimer = setTimeout(checkSelection, 240);
+    selTimer = setTimeout(checkSelection, 140);
   });
   $('#stage').addEventListener('click', function (ev) {
     const m = ev.target.closest && ev.target.closest('mark.hl');
@@ -3569,6 +4019,7 @@ function bindEvents() {
 
   // 手势：翻页模式下左右滑
   let sx = 0, sy = 0, tStart = 0, inBar = false, lastLongPress = 0, lastSwipe = 0;
+  let selActiveAt = 0;   // 选区最后一次「有内容」的时刻
   $('#reader').addEventListener('touchstart', function (ev) {
     const t = ev.touches[0];
     sx = t.clientX; sy = t.clientY; tStart = Date.now();
@@ -3576,12 +4027,24 @@ function bindEvents() {
   }, { passive: true });
 
   // 滑动翻页 + 记录长按（长按交给系统选字）
+  /* 是否正处于「选字」状态：长按选字后手指不抬起直接拖，会走到 touchend，
+     以前会被当成翻页滑动，把正在进行的框选打断（表现：斜着拖框选不到，
+     竖直拖却没事，因为竖直方向 dy 占优不触发翻页）。 */
+  const hasTextSelectionNow = function () {
+    try {
+      const sel = window.getSelection();
+      return !!(sel && sel.rangeCount > 0 && !sel.isCollapsed && String(sel));
+    } catch (e) { return false; }
+  };
+
   $('#reader').addEventListener('touchend', function (ev) {
     const t = ev.changedTouches[0];
     const dx = t.clientX - sx, dy = t.clientY - sy;
     const dt = Date.now() - tStart;
     if (dt > 340) lastLongPress = Date.now();
     if (inBar || settings.mode !== 'page') return;
+    // 本次手势期间只要出现过非空选区，就当选字处理，绝不翻页
+    if (selActiveAt >= tStart || hasTextSelectionNow()) { lastSwipe = Date.now(); return; }
     if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy)) {
       lastSwipe = Date.now();
       turn(dx < 0 ? 1 : -1);
@@ -3592,7 +4055,9 @@ function bindEvents() {
   let pStart = null;
   document.addEventListener('pointerdown', function (ev) {
     if (!$('#reader').classList.contains('active')) { pStart = null; return; }
-    if (settings.mode !== 'page') { pStart = null; return; }
+    // 这里以前有 `if (settings.mode !== 'page') return;`，
+    // 结果滚动模式下永远不记录按下点，pointerup 第一句就 return，
+    // 轻点唤出工具条的逻辑从来没执行过。模式判断放到 pointerup 里做。
     pStart = { x: ev.clientX, y: ev.clientY, t: Date.now(), target: ev.target };
   }, true);
 
@@ -3604,12 +4069,29 @@ function bindEvents() {
     const dt = Date.now() - st.t;
     const dx = ev.clientX - st.x, dy = ev.clientY - st.y;
     if (dt > 350 || Math.abs(dx) > 14 || Math.abs(dy) > 14) return;   // 长按 / 滑动
-    if (Date.now() - lastSwipe < 400) return;
+    // ⚠️ 顺序很重要：必须先排除「点在 UI 上」，再判断选区。
+    // 之前把选区判断放在前面，点「复制 / 全选 / ✕」时会先清掉选区并把条子删掉，
+    // 按钮的 click 根本来不及触发 —— 表现为点了复制没反应、也没有任何提示。
     if (st.target && st.target.closest && st.target.closest(
       '.reader-top,.reader-bottom,.dialog-mask,#dialog,#searchPanel,#toc,#ttsSet,#sheet,.mask,.sel-bar,.toc')) return;
     const readerEl = $('#reader');
     const hiddenNow = readerEl.classList.contains('bars-hidden');   // 按实际状态取反
-    if (settings.mode !== 'page') { showBars(hiddenNow); return; }
+    if (settings.mode !== 'page') {
+      // 滚动模式没有翻页，轻点永远=切换工具条（否则选区一残留就再也点不出菜单）
+      if (hasTextSelectionNow()) {
+        try { window.getSelection().removeAllRanges(); } catch (e) {}
+        hideSelBar();
+      }
+      showBars(hiddenNow);
+      return;
+    }
+    if (selActiveAt >= st.t || hasTextSelectionNow()) {
+      // 左右翻页模式下，有选区时轻点在正文上 = 取消选区（别把它当成翻页）
+      try { window.getSelection().removeAllRanges(); } catch (e) {}
+      hideSelBar();
+      return;
+    }
+    if (Date.now() - lastSwipe < 400) return;
     const w = window.innerWidth;
     if (ev.clientX < w * 0.3) turn(-1);
     else if (ev.clientX > w * 0.7) turn(1);

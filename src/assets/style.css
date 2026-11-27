@@ -168,8 +168,12 @@ body[data-theme="night"] .round.solid{background:var(--accent);color:#0e1116}
   position:absolute;inset:0;overflow:hidden;background-color:var(--paper);
   background-image:var(--paper-veil),var(--paper-img);
   background-size:cover;background-position:center;
-  perspective:1700px;perspective-origin:50% 45%;
+  /* 注意：这里不再常驻 perspective。
+     透视只在「立体翻页」那 0.5 秒需要；常驻会让整个阅读区处于 3D 渲染上下文里，
+     而 Chromium 在 3D/合成层里的文本选区 hit-test 会偏移 —— 表现就是第一行拖
+     起点抓手往右框选会跳到章节开头。翻页时由 .stage.flipping 临时开启。 */
 }
+.stage.flipping{perspective:1700px;perspective-origin:50% 45%}
 .stage::after{
   content:'';position:absolute;inset:0;pointer-events:none;
   background-image:var(--grain);opacity:var(--grain-op);mix-blend-mode:multiply;
@@ -360,38 +364,71 @@ body[data-mode="scroll"] .zones{display:none}
 .page-in.measure{transition:none}
 
 
-/* ---------- 物理翻书效果 ---------- */
+/* ---------- 仿真翻页 ----------
+   思路：真纸是「绕书脊弯过去」的，不是一张卡片平转。
+   所以除了 rotateY，还叠两层光影：
+     · 纸面上的卷曲明暗（靠书脊提亮、靠自由边压暗）
+     · 翻动时投在底页上的影子（从右侧扫过来、再收走）
+   透视只在 .stage.flipping 期间开启，平时关掉（开着会让首行选字出错）。
+   ------------------------------------------------ */
 .flip-page{
   background-color:var(--paper);
   background-image:var(--paper-veil),var(--paper-img);
   background-size:cover;background-position:center;
-  transform-origin:left center;
+  transform-origin:left center;            /* 书脊在左边 */
   backface-visibility:hidden;-webkit-backface-visibility:hidden;
   transform-style:preserve-3d;
+  will-change:transform;
   z-index:3;
-  box-shadow:12px 0 34px rgba(0,0,0,.28);
 }
+/* 纸面卷曲的明暗：靠书脊处亮、到自由边逐渐压暗 */
+.flip-page::before{
+  content:"";position:absolute;inset:0;pointer-events:none;opacity:0;z-index:2;
+  background:linear-gradient(90deg,
+    rgba(255,255,255,.30) 0%,
+    rgba(255,255,255,0)   14%,
+    rgba(0,0,0,0)         58%,
+    rgba(0,0,0,.42)      100%);
+}
+/* 纸背面翻过去之后的残影（越过 90° 时给一点厚度感） */
 .flip-page::after{
-  content:"";position:absolute;inset:0;pointer-events:none;opacity:0;border-radius:0;
-  background:linear-gradient(90deg,rgba(0,0,0,0) 35%,rgba(0,0,0,.42));
+  content:"";position:absolute;inset:0;pointer-events:none;opacity:0;z-index:2;
+  background:linear-gradient(90deg,rgba(0,0,0,.55),rgba(0,0,0,.06) 60%,rgba(0,0,0,0));
 }
-@keyframes shufangFlipOut{
-  from{transform:rotateY(0deg)}
-  to{transform:rotateY(-104deg)}
+
+/* 底页：承受上方纸页投下的影子 */
+.flip-under{position:absolute}
+.flip-under::after{
+  content:"";position:absolute;inset:0;pointer-events:none;z-index:5;
+  background:linear-gradient(90deg,rgba(0,0,0,.42),rgba(0,0,0,.06) 46%,rgba(0,0,0,0) 72%);
+  opacity:0;
 }
-@keyframes shufangFlipIn{
-  from{transform:rotateY(-104deg)}
-  to{transform:rotateY(0deg)}
+
+@keyframes shufangTurnOut{
+  0%   {transform:rotateY(0deg)}
+  72%  {transform:rotateY(-96deg)}
+  100% {transform:rotateY(-108deg)}
 }
-@keyframes shufangShade{
-  0%{opacity:0}
-  55%{opacity:.6}
-  100%{opacity:.25}
+@keyframes shufangTurnIn{
+  0%   {transform:rotateY(-108deg)}
+  28%  {transform:rotateY(-96deg)}
+  100% {transform:rotateY(0deg)}
 }
-.flip-out{animation:shufangFlipOut .5s cubic-bezier(.34,.05,.28,1) forwards}
-.flip-out::after{animation:shufangShade .5s forwards}
-.flip-in{animation:shufangFlipIn .5s cubic-bezier(.34,.05,.28,1) forwards}
-.flip-in::after{animation:shufangShade .5s reverse forwards}
+@keyframes shufangCurlOut{
+  0%{opacity:0} 45%{opacity:.75} 72%{opacity:1} 100%{opacity:1}
+}
+@keyframes shufangCurlIn{
+  0%{opacity:1} 30%{opacity:1} 100%{opacity:0}
+}
+@keyframes shufangUnderShade{
+  0%{opacity:0} 40%{opacity:1} 100%{opacity:0}
+}
+
+.flip-out{animation:shufangTurnOut .5s cubic-bezier(.36,.06,.22,1) forwards}
+.flip-out::before{animation:shufangCurlOut .5s ease-out forwards}
+.flip-in{animation:shufangTurnIn .5s cubic-bezier(.36,.06,.22,1) forwards}
+.flip-in::before{animation:shufangCurlIn .5s ease-out forwards}
+.flip-under::after{animation:shufangUnderShade .5s ease-out forwards}
 
 .lbl-sm{margin:16px 0 8px;font-size:14px;color:var(--dim)}
 .themes button span{color:#4a4034;background:rgba(255,255,255,.55);border-radius:6px;padding:1px 5px}
@@ -418,8 +455,16 @@ body[data-mode="scroll"] .zones{display:none}
 
 /* ---------- 多栏分页 ---------- */
 .flowwrap{position:absolute;inset:0;padding:var(--pad-y) var(--pad-x)}
-.flowclip{position:relative;overflow:hidden}
-.flow{column-fill:auto;font-family:var(--book);font-size:var(--fs);line-height:var(--lh);color:var(--ink);will-change:transform}
+.flowclip{position:relative;overflow:hidden;
+  /* 关闭滚动锚定：朗读换段时会先拆掉上一段的 <mark> 再套新的，那是在当前位置
+     上方改 DOM，Chrome 的 scroll-anchoring 会自动调 scrollTop「保持视觉稳定」，
+     结果把整页推走两行。页面定位完全由我们自己的 scrollTop 决定，不需要它代劳。 */
+  overflow-anchor:none}
+/* 普通纵向文本流（不再用多列）。按页高裁切 + scrollTop 定位，
+   和「上下滚动」模式同一套渲染路径，选区判定正常。 */
+.flow{font-family:var(--book);font-size:var(--fs);line-height:var(--lh);color:var(--ink);
+  overflow-anchor:none;
+  padding-top:22px}
 .scroll-page{padding:var(--pad-y) var(--pad-x) calc(var(--pad-y) + 60px);
   font-family:var(--book);font-size:var(--fs);line-height:var(--lh);color:var(--ink);min-height:100%}
 
@@ -927,3 +972,9 @@ mark.speech{background:rgba(255,214,102,.5);border-radius:3px;color:inherit;
 }
 .rec-docs button small{opacity:.6;font-size:11.5px}
 .rec-docs button:active{background:var(--accent-2);color:#fff}
+
+/* 选字条：触摸期间会被 JS 置为透明，加个短过渡不至于闪 */
+.sel-bar{transition:opacity .08s linear}
+
+/* 滚动模式：页脚（章名）不能跟着内容滚，否则会压在正文上 */
+body[data-mode="scroll"] .page-foot{position:fixed}
