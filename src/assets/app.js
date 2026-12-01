@@ -17,7 +17,7 @@ window.onerror = function (msg, src, line) {
 const $  = s => document.querySelector(s);
 const $$ = s => Array.from(document.querySelectorAll(s));
 const hasBridge = typeof AndroidBridge !== 'undefined';
-const APP_VERSION = '10.10';
+const APP_VERSION = '10.12';
 
 /* ---------------- 小工具 ---------------- */
 const esc = s => String(s == null ? '' : s)
@@ -161,9 +161,11 @@ window.dshBack = function () {
 
 /* 系统文件选择器回调 */
 /* 从别的应用「打开方式」传进来的文件 */
-window.onExternalFile = function (json) {
+/* 真正的处理逻辑（等启动完成后再调用） */
+function handleExternalFile(json) {
   let r = {};
   try { r = JSON.parse(json || '{}'); } catch (e) {}
+  if (r.error) { toast('打开失败：' + r.error, 4000); return; }   // 原生侧读取失败时明确告知
   if (!r.name) return;
   if (r.kind === 'epub') {
     const b64 = AndroidBridge.readBase64(r.path);
@@ -175,8 +177,19 @@ window.onExternalFile = function (json) {
     importPdf(r.name, r.path).then(function (b) { if (b) openBook(b.id); });
     return;
   }
-  openEditor(r.name, r.text || '', r.enc || 'utf-8', r.path || '');
-  setScreen('editor');
+  // 文本：和「打开方式」的预期一致 —— **导入书架并直接打开阅读**
+  // （以前是塞进编辑器、不进书架，用户会以为文件没打开成功）
+  importTextAsBook(r.name, r.text || '', r.path || '').then(function (b) {
+    if (b) openBook(b.id);
+  });
+}
+
+/* 启动没走完就收到外部文件的话先屯着，等启动占位画面铺好再处理，
+   否则会被启动段那句 gotoModule('home') 顶回主页。 */
+let __booted = false, __extQueue = null;
+window.onExternalFile = function (json) {
+  if (!__booted) { __extQueue = json; return; }
+  handleExternalFile(json);
 };
 
 window.onPickedFile = function (json) {
@@ -219,10 +232,14 @@ async function importTextAsBook(name, text, srcPath) {
       createdAt: Date.now(),
       last: null
     };
+    // 同一本书再打开一次不该产生第二本（importPdf 早就有这个判断，文本这条以前漏了）
+    const dup = findSameBook(book.title, book.chaptersCount);
+    if (dup) { toast('书架里已经有这本了', 2400); return dup; }
     await Store.put(book);
     await loadShelf();
     toast('已加入书架：' + book.title + '（' + book.chaptersCount + ' 章）');
-  } catch (e) { toast('导入失败：' + (e.message || e)); }
+    return book;                       // 调用方要拿 id 直接打开阅读
+  } catch (e) { toast('导入失败：' + (e.message || e)); return null; }
 }
 
 /* ---------------- 文件浏览（仅 APK 内可用） ---------------- */
@@ -5854,6 +5871,15 @@ document.addEventListener('click', function (ev) {
   refreshKidOut();
   const iv = setInterval(function () {
     const h = document.getElementById('home');
-    if (h) { clearInterval(iv); gotoModule('home'); }
+    if (!h) return;
+    clearInterval(iv);
+    __booted = true;                       // 启动占位完成，外部文件可以处理了
+    if (__extQueue) {
+      const q = __extQueue;
+      __extQueue = null;
+      setTimeout(function () { handleExternalFile(q); }, 0);   // 别去主页，直接打开
+      return;
+    }
+    gotoModule('home');
   }, 100);
 })();

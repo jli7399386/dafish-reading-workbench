@@ -76,7 +76,11 @@ public class MainActivity extends Activity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
-                dispatchExternalFile();
+                // 和影音工作台同一个做法：等启动段把界面铺好（它有一句固定的
+                // gotoModule('home')）再投递，否则刚打开的页面会被顶回主页。
+                if (pendingUri != null) {
+                    web.postDelayed(new Runnable() { public void run() { dispatchExternalFile(); } }, 900);
+                }
             }
         });
         web.setWebChromeClient(new WebChromeClient());
@@ -1084,6 +1088,24 @@ public class MainActivity extends Activity {
         }).start();
     }
 
+    /* 把 URI 直接流式拷到目标文件。
+       ⚠️ 以前是 readUri() 把整个文件读进内存再写盘：打开几十 MB 的扫描版 PDF 会
+       OutOfMemoryError，而 OOM 是 Error 不是 Exception，外层 catch(Exception) 接不住，
+       进程直接被杀 —— 用户看到的就是「打开 PDF 闪退」。改为边读边写，内存占用恒定。 */
+    private void copyUriToFile(Uri uri, File dst) throws Exception {
+        InputStream in = getContentResolver().openInputStream(uri);
+        if (in == null) throw new Exception("打不开这个文件");
+        FileOutputStream out = new FileOutputStream(dst);
+        try {
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+        } finally {
+            try { in.close(); } catch (Exception ignored) {}
+            try { out.close(); } catch (Exception ignored) {}
+        }
+    }
+
     private byte[] readUri(Uri uri) throws Exception {
         InputStream in = getContentResolver().openInputStream(uri);
         ByteArrayOutputStream bo = new ByteArrayOutputStream();
@@ -1121,6 +1143,7 @@ public class MainActivity extends Activity {
         new Thread(new Runnable() {
             public void run() {
                 String payload = null;
+                String err = null;
                 try {
                     String name = displayName(uri);
                     String lower = name.toLowerCase();
@@ -1128,9 +1151,7 @@ public class MainActivity extends Activity {
                         File dir = new File(getFilesDir(), "incoming");
                         if (!dir.exists()) dir.mkdirs();
                         File f = new File(dir, System.currentTimeMillis() + ".epub");
-                        FileOutputStream fo = new FileOutputStream(f);
-                        fo.write(readUri(uri));
-                        fo.close();
+                        copyUriToFile(uri, f);
                         JSONObject o = new JSONObject();
                         o.put("kind", "epub");
                         o.put("name", name);
@@ -1138,9 +1159,7 @@ public class MainActivity extends Activity {
                         payload = o.toString();
                     } else if (lower.endsWith(".pdf")) {
                         String dst = new Bridge().pdfStorePath(name);
-                        FileOutputStream pfo = new FileOutputStream(dst);
-                        pfo.write(readUri(uri));
-                        pfo.close();
+                        copyUriToFile(uri, new File(dst));
                         JSONObject o = new JSONObject();
                         o.put("kind", "pdf");
                         o.put("name", name);
@@ -1155,8 +1174,16 @@ public class MainActivity extends Activity {
                         if (real != null) o.put("path", real);
                         payload = o.toString();
                     }
-                } catch (Exception e) { payload = null; }
-                if (payload == null) return;
+                } catch (Exception e) {
+                    err = e.getClass().getSimpleName() + ": " + e.getMessage();
+                } catch (Throwable t) {
+                    // OOM 之类是 Error，专门再兜一层，绝不让它把进程带走
+                    err = t.getClass().getSimpleName();
+                    if (t instanceof OutOfMemoryError) err = "文件太大，内存不够（" + err + "）";
+                }
+                if (payload == null) {
+                    payload = "{\"error\":" + JSONObject.quote(err == null ? "读取失败" : err) + "}";
+                }
                 final String js = "window.onExternalFile&&window.onExternalFile(" + JSONObject.quote(payload) + ")";
                 web.post(new Runnable() { public void run() { web.evaluateJavascript(js, null); } });
             }

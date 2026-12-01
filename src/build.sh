@@ -2,7 +2,7 @@
 # 大肥鱼书房 · 构建脚本
 set -e
 SRC="$(cd "$(dirname "$0")" && pwd)"
-VERSION="10.10"
+VERSION="10.12"
 OUTNAME="大肥鱼看书图文工作台手机版-v${VERSION}.apk"
 OUT="$SRC/build"
 KEYDIR="$(dirname "$SRC")"
@@ -49,25 +49,10 @@ echo "[5/7] zipalign"
 "$ZIPALIGN" -f 4 "$OUT/app-unsigned.apk" "$OUT/app-aligned.apk"
 
 echo "[6/7] 签名"
-# 签名密钥和密码都不随仓库分发。
-#   KS=/path/to/your.keystore DAFISH_KS_PASS=密码 sh build.sh
-# 或者把密码写进 src/.kspass（已在 .gitignore 里排除）。
-[ -n "$KS" ] && [ -f "$KS" ] || {
-  for c in "$SRC"/*.keystore "$SRC"/../*.keystore; do
-    [ -f "$c" ] && { KS="$c"; break; }
-  done
-}
-[ -n "$DAFISH_KS_PASS" ] || {
-  for f in "$SRC/.kspass" "$SRC/../.kspass"; do
-    [ -f "$f" ] && { DAFISH_KS_PASS="$(cat "$f")"; break; }
-  done
-}
-if [ -z "$KS" ] || [ ! -f "$KS" ] || [ -z "$DAFISH_KS_PASS" ]; then
-  cp -f "$OUT/app-aligned.apk" "$DIST/${OUTNAME%.apk}-unsigned.apk"
-  echo "没有签名密钥或密码，只产出未签名包（仅供检查编译）：$DIST/${OUTNAME%.apk}-unsigned.apk"
-  echo "打正式包：KS=/path/your.keystore DAFISH_KS_PASS=密码 sh build.sh"
-  exit 0
-fi
+KS="$KEYDIR/签名密钥-勿删-shufang.keystore"
+[ -f "$KS" ] || { echo "找不到签名密钥（$KS）"; exit 1; }
+DAFISH_KS_PASS="${DAFISH_KS_PASS:-$(cat "$SRC/.kspass" 2>/dev/null)}"
+[ -n "$DAFISH_KS_PASS" ] || { echo "缺少签名密码：写一份 src/.kspass"; exit 1; }
 "$APKSIGNER" sign --ks "$KS" --ks-pass "pass:$DAFISH_KS_PASS" --key-pass "pass:$DAFISH_KS_PASS" \
   --out "$OUT/$OUTNAME" "$OUT/app-aligned.apk"
 
