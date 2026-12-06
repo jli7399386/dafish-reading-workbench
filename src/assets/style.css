@@ -978,3 +978,12 @@ mark.speech{background:rgba(255,214,102,.5);border-radius:3px;color:inherit;
 
 /* 滚动模式：页脚（章名）不能跟着内容滚，否则会压在正文上 */
 body[data-mode="scroll"] .page-foot{position:fixed}
+
+/* ---------- 画图 · 文字标注 ---------- */
+#drTextLayer{z-index:2}
+.tx-row{display:flex;align-items:center;gap:8px;margin:10px 0}
+.tx-lbl{font-size:13px;color:var(--dim,#888);flex:none}
+.tx-btn{height:36px;padding:0 14px;border-radius:10px;background:#f0ebe2;color:#4a4034;font-size:14px}
+.tx-num{font-size:15px;min-width:34px;text-align:center}
+.tx-colors{gap:10px;flex-wrap:wrap}
+.txc{width:28px;height:28px;border-radius:50%;border:1.5px solid rgba(0,0,0,.12)}

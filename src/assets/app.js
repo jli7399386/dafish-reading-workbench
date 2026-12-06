@@ -17,7 +17,7 @@ window.onerror = function (msg, src, line) {
 const $  = s => document.querySelector(s);
 const $$ = s => Array.from(document.querySelectorAll(s));
 const hasBridge = typeof AndroidBridge !== 'undefined';
-const APP_VERSION = '10.12';
+const APP_VERSION = '10.15';
 
 /* ---------------- 小工具 ---------------- */
 const esc = s => String(s == null ? '' : s)
@@ -4372,6 +4372,8 @@ function drawBackgroundImage(im) {
   }
   DR.ctx.lineCap = 'round';
   DR.ctx.lineJoin = 'round';
+  drSyncTextCanvas();
+  drRenderTexts();
   drScheduleDraft();
   drDraftState('已导入底图 ' + nw + '×' + nh);
   kidToast('底图已铺好，可以开始画了');
@@ -4965,7 +4967,9 @@ const DR = {
   lastDraw: 'pen',     // 上次用的画笔工具，点「拿起笔」回到它
   color: '#e74c3c',
   size: 4,             // 默认笔刷 4（和排第一的快捷按钮一致）
-  lastX: 0, lastY: 0, hist: [], inited: false
+  lastX: 0, lastY: 0, hist: [], inited: false,
+  texts: [],            // 文字层（对象数组，可拖动、可再次编辑）
+  tcanvas: null, tctx: null, dragText: null, dragOff: null, dragMoved: false
 };
 const DR_COLORS = ['#e74c3c','#e67e22','#f1c40f','#2ecc71','#1abc9c','#3498db',
                    '#9b59b6','#e84393','#795548','#34495e','#000000','#ffffff'];
@@ -5124,6 +5128,18 @@ function initDraw() {
       return;
     }
     if (DR.tool === 'fill') { drFillAt(Math.round(p.x), Math.round(p.y)); return; }
+    if (DR.tool === 'text') {
+      const hit = drHitText(p.x, p.y);
+      if (hit) {
+        // 点在已有文字上 → 准备拖动；松手前没移动就当成"点我编辑"
+        DR.dragText = hit; DR.dragMoved = false;
+        DR.dragOff = { dx: p.x - hit.x, dy: p.y - hit.y };
+        DR.selText = hit; drRenderTexts();
+      } else {
+        drAddTextAt(Math.round(p.x), Math.round(p.y));
+      }
+      return;
+    }
     if (drIsShape()) { drShapeStart(p.x, p.y); drShowCoord(DR_PT0, DR_PT0); return; }
     drPushHist();
     DR.drawing = true;
@@ -5154,6 +5170,17 @@ function initDraw() {
     }
 
     const p = pos(ev);
+    if (DR.dragText) {
+      ev.preventDefault();
+      const nx = p.x - DR.dragOff.dx, ny = p.y - DR.dragOff.dy;
+      if (!DR.dragMoved && (Math.abs(nx - DR.dragText.x) > 2 || Math.abs(ny - DR.dragText.y) > 2)) {
+        DR.dragMoved = true;
+        drPushHist();          // 记录拖动前的位置，可撤销
+      }
+      DR.dragText.x = nx; DR.dragText.y = ny;
+      drRenderTexts();
+      return;
+    }
     if (!DR.drawing) {
       if (DR.coordOn) drShowCoord(p, null);
       return;
@@ -5176,6 +5203,13 @@ function initDraw() {
       return;
     }
     if (DRHAND.down) { DRHAND.down = false; return; }
+    if (DR.dragText) {
+      const obj = DR.dragText, moved = DR.dragMoved;
+      DR.dragText = null; DR.dragMoved = false;
+      if (moved) { drSaveDraft(); }
+      else { drTextSheet(obj, false); }
+      return;
+    }
     if (DR.drawing && drIsShape()) {
       let x = NaN, y = NaN;
       try { const q = drSnapPoint(pos(ev)); x = q.x; y = q.y; } catch (e) {}
@@ -5495,6 +5529,7 @@ function drSaveDraft() {
       color: DR.color,
       size: DR.size,
       tool: DR.tool === 'hand' ? (DR.lastDraw || 'pen') : DR.tool,
+      texts: (DR.texts || []).map(function (x) { return Object.assign({}, x); }),
       ts: Date.now()
     };
     let url = '';
@@ -5591,6 +5626,10 @@ function drRestoreDraft() {
     DR.ctx.drawImage(img, 0, 0);
     DR.ctx.lineCap = 'round';
     DR.ctx.lineJoin = 'round';
+    DR.texts = (d.texts || []).map(function (x) { return Object.assign({}, x); });
+    DR.selText = null;
+    drSyncTextCanvas();
+    drRenderTexts();
     DR.hist = [];
     drPushHist();
     if (d.color) DR.color = d.color;
@@ -5631,6 +5670,8 @@ async function drResizeCanvas(w, h) {
   DR.ctx = DR.canvas.getContext('2d', { willReadFrequently: true });
   DR.ctx.fillStyle = '#ffffff';
   DR.ctx.fillRect(0, 0, w, h);
+  DR.texts = []; DR.selText = null;
+  drSyncTextCanvas(); drRenderTexts();
   DR.ctx.lineCap = 'round';
   DR.ctx.lineJoin = 'round';
   DR.hist = [];
@@ -5645,9 +5686,187 @@ async function drResizeCanvas(w, h) {
 
 function drPushHist() {
   try {
-    DR.hist.push(DR.canvas.toDataURL('image/png'));
+    if (!DR.canvas) return;
+    DR.hist.push({
+      img: DR.canvas.toDataURL('image/png'),
+      texts: (DR.texts || []).map(function (x) { return Object.assign({}, x); })
+    });
     if (DR.hist.length > 12) DR.hist.shift();
   } catch (e) {}
+}
+
+/* =========================================================================
+   文字标注层
+   -------------------------------------------------------------------------
+   文字不烘进位图，而是作为独立对象存在 drText 这层画布上：
+     · 点空白处 → 新建文字
+     · 点已有的文字 → 可再编辑（内容 / 字号 / 颜色 / 删除）
+     · 按住已有的文字拖动 → 改位置
+   导出和草稿会把两层合成，撤销则两支一起回退。
+   ========================================================================= */
+const DR_FONT = '"HarmonyOS Sans SC","Noto Sans CJK SC","Source Han Sans SC",sans-serif';
+
+function drLum(hex) {
+  try {
+    const c = String(hex).toLowerCase();
+    const r = parseInt(c.slice(1, 3), 16), g = parseInt(c.slice(3, 5), 16), b = parseInt(c.slice(5, 7), 16);
+    return (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+  } catch (e) { return 0.5; }
+}
+function drSyncTextCanvas() {
+  // 注意：画布 id 是 drTextLayer，工具按钮 id 是 drText，别撞车
+  const c = document.getElementById('drTextLayer');
+  if (!c || !DR.canvas) return;
+  if (c.width !== DR.canvas.width || c.height !== DR.canvas.height) {
+    c.width = DR.canvas.width;
+    c.height = DR.canvas.height;
+  }
+  DR.tcanvas = c;
+  DR.tctx = c.getContext('2d');
+}
+function drTextLines(t) { return String((t && t.text) || '').split('\n'); }
+function drTextSize(t) { return Math.max(12, Math.round((t && t.size) || 24)); }
+function drTextBox(t) {
+  const size = drTextSize(t);
+  const lh = Math.round(size * 1.32);
+  const ctx = DR.tctx || DR.ctx;
+  let w = size * 1.2;
+  if (ctx) {
+    ctx.save();
+    ctx.font = '700 ' + size + 'px ' + DR_FONT;
+    drTextLines(t).forEach(function (ln) { w = Math.max(w, ctx.measureText(ln).width); });
+    ctx.restore();
+  }
+  return { x: t.x, y: t.y, w: w, h: lh * drTextLines(t).length };
+}
+function drDrawTextObj(ctx, t) {
+  const size = drTextSize(t);
+  const lh = Math.round(size * 1.32);
+  ctx.save();
+  ctx.textBaseline = 'top';
+  ctx.lineJoin = 'round';
+  ctx.miterLimit = 2;
+  ctx.font = '700 ' + size + 'px ' + DR_FONT;
+  // 描边取反差色：浅色字配深边、深色字配白边，压在任何底图上都看得清
+  ctx.strokeStyle = (drLum(t.color) > 0.6) ? 'rgba(0,0,0,.85)' : 'rgba(255,255,255,.95)';
+  ctx.lineWidth = Math.max(3, Math.round(size / 7));
+  ctx.fillStyle = t.color;
+  drTextLines(t).forEach(function (ln, i) {
+    const yy = t.y + i * lh;
+    ctx.strokeText(ln, t.x, yy);
+    ctx.fillText(ln, t.x, yy);
+  });
+  ctx.restore();
+}
+function drRenderTexts() {
+  if (!DR.tctx) drSyncTextCanvas();
+  const ctx = DR.tctx;
+  if (!ctx) return;
+  ctx.clearRect(0, 0, DR.tcanvas.width, DR.tcanvas.height);
+  (DR.texts || []).forEach(function (t) { drDrawTextObj(ctx, t); });
+  // 选中态：虚线框，提示"可以拖"
+  if (DR.selText) {
+    const b = drTextBox(DR.selText);
+    ctx.save();
+    ctx.setLineDash([8, 6]);
+    ctx.strokeStyle = '#2b7de9';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(b.x - 8, b.y - 8, b.w + 16, b.h + 16);
+    ctx.restore();
+  }
+}
+function drHitText(x, y) {
+  const arr = DR.texts || [];
+  for (let i = arr.length - 1; i >= 0; i--) {
+    const b = drTextBox(arr[i]);
+    if (x >= b.x - 10 && x <= b.x + b.w + 10 && y >= b.y - 10 && y <= b.y + b.h + 10) return arr[i];
+  }
+  return null;
+}
+function drTextId() { return 't' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5); }
+
+/* 新建文字：点画布空白处 */
+function drAddTextAt(x, y) {
+  uiPrompt({ title: '添加文字', placeholder: '输入要标注的文字（可换行）' }).then(function (txt) {
+    const str = String(txt || '').trim();
+    if (!str) return;
+    drPushHist();
+    const obj = { id: drTextId(), x: x, y: y, text: str, size: Math.max(18, DR.size * 6), color: DR.color };
+    DR.texts.push(obj);
+    DR.selText = obj;
+    drRenderTexts();
+    drSaveDraft();
+    drTextSheet(obj, true);
+  });
+}
+
+/* 编辑已有文字：内容 / 字号 / 颜色 / 删除 */
+function drTextSheet(obj, isNew) {
+  const mask = document.createElement('div');
+  mask.className = 'dialog-mask';
+  const box = document.createElement('div');
+  box.className = 'dialog';
+  const colors = DR_COLORS.slice(0, 8).map(function (c) {
+    return '<button class="txc" data-c="' + c + '" style="background:' + c + ';' +
+           (c === obj.color ? 'outline:2.5px solid #2b7de9;outline-offset:2px' : '') + '"></button>';
+  }).join('');
+  box.innerHTML =
+    '<h4>文字标注</h4>' +
+    '<textarea class="dlg-input" rows="3" placeholder="输入文字（可换行）"></textarea>' +
+    '<div class="tx-row"><span class="tx-lbl">字号</span>' +
+      '<button id="txMinus" class="tx-btn">A−</button>' +
+      '<b id="txSize" class="tx-num">' + drTextSize(obj) + '</b>' +
+      '<button id="txPlus" class="tx-btn">A＋</button></div>' +
+    '<div class="tx-row tx-colors">' + colors + '</div>' +
+    '<div class="dialog-acts">' +
+      '<button id="txDel" class="danger">删除</button>' +
+      '<button id="txOk">完成</button>' +
+    '</div>';
+  mask.appendChild(box);
+  document.body.appendChild(mask);
+  const ta = box.querySelector('.dlg-input');
+  const numEl = box.querySelector('#txSize');
+  ta.value = obj.text;
+  setTimeout(function () { try { ta.focus(); } catch (e) {} }, 80);
+
+  const refresh = function () {
+    numEl.textContent = drTextSize(obj);
+    obj.text = ta.value.replace(/\s+$/, '') || obj.text;
+    drRenderTexts();
+  };
+  box.querySelector('#txMinus').onclick = function () { obj.size = Math.max(12, drTextSize(obj) - 4); refresh(); };
+  box.querySelector('#txPlus').onclick = function () { obj.size = Math.min(160, drTextSize(obj) + 4); refresh(); };
+  box.querySelectorAll('.txc').forEach(function (b) {
+    b.onclick = function () {
+      obj.color = b.dataset.c;
+      box.querySelectorAll('.txc').forEach(function (x) {
+        x.style.outline = (x.dataset.c === obj.color) ? '2.5px solid #2b7de9' : 'none';
+        x.style.outlineOffset = '2px';
+      });
+      drRenderTexts();
+    };
+  });
+  box.querySelector('#txDel').onclick = function () {
+    drPushHist();
+    DR.texts = DR.texts.filter(function (x) { return x !== obj; });
+    DR.selText = null;
+    drRenderTexts();
+    drSaveDraft();
+    mask.remove();
+  };
+  box.querySelector('#txOk').onclick = function () {
+    obj.text = ta.value.replace(/\s+$/, '');
+    if (!obj.text.trim()) {
+      DR.texts = DR.texts.filter(function (x) { return x !== obj; });
+    }
+    DR.selText = null;
+    ta.dispatchEvent(new Event('change'));
+    drRenderTexts();
+    drSaveDraft();
+    mask.remove();
+  };
+  ta.addEventListener('input', function () { obj.text = ta.value; drRenderTexts(); });
+  void isNew;
 }
 
 function drDot(x, y) {
@@ -5678,7 +5897,7 @@ function setDrTool(t) {
   DR.tool = t;
   if (t !== 'hand') DR.lastDraw = t;
   const map = { pen: 'drPen', eraser: 'drEraser', fill: 'drFill', line: 'drLine',
-                rect: 'drRect', circle: 'drCircle' };
+                rect: 'drRect', circle: 'drCircle', text: 'drText' };
   Object.keys(map).forEach(function (k) {
     const b = document.getElementById(map[k]);
     if (b) b.classList.toggle('on', k === t);
@@ -5809,12 +6028,19 @@ function drFillAt(sx, sy) {
 function drUndo() {
   if (!DR.hist.length) { kidToast('没有可撤销的'); return; }
   const prev = DR.hist.pop();
+  const src = (typeof prev === 'string') ? prev : prev.img;
+  const texts = (typeof prev === 'string') ? null : prev.texts;
   const img = new Image();
   img.onload = function () {
     DR.ctx.clearRect(0, 0, DR.canvas.width, DR.canvas.height);
     DR.ctx.drawImage(img, 0, 0);
+    if (texts) {
+      DR.texts = texts.map(function (x) { return Object.assign({}, x); });
+      DR.selText = null;
+      drRenderTexts();
+    }
   };
-  img.src = prev;
+  img.src = src;
 }
 
 function drClear() {
@@ -5822,13 +6048,28 @@ function drClear() {
   DR.ctx.globalCompositeOperation = 'source-over';
   DR.ctx.fillStyle = '#ffffff';
   DR.ctx.fillRect(0, 0, DR.canvas.width, DR.canvas.height);
+  DR.texts = []; DR.selText = null;
+  drRenderTexts();
   drDiscardDraft();          // 不然下次进来又把清掉的东西恢复回来
+}
+
+/* 把笔画层和文字层合成成一张图 */
+function drCompose() {
+  const out = document.createElement('canvas');
+  out.width = DR.canvas.width;
+  out.height = DR.canvas.height;
+  const c = out.getContext('2d');
+  c.fillStyle = '#ffffff';
+  c.fillRect(0, 0, out.width, out.height);
+  c.drawImage(DR.canvas, 0, 0);
+  if (DR.tcanvas) c.drawImage(DR.tcanvas, 0, 0);
+  return out;
 }
 
 async function drSave() {
   const name = await askFileName('画图', 'png');
   if (!name) return;
-  const url = DR.canvas.toDataURL('image/png');
+  const url = drCompose().toDataURL('image/png');
   try {
     drSaveDraft();
     const r = AndroidBridge.saveDataUrl(KID_OUT + '/' + name, url);
@@ -5850,6 +6091,7 @@ document.addEventListener('click', function (ev) {
     case 'drLine': setDrTool('line'); break;
     case 'drRect': setDrTool('rect'); break;
     case 'drCircle': setDrTool('circle'); break;
+    case 'drText': setDrTool('text'); break;
     case 'drModeToggle':
       setDrTool(DR.tool === 'hand' ? (DR.lastDraw || 'pen') : 'hand');
       break;

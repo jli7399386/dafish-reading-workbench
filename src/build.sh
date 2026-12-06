@@ -2,7 +2,7 @@
 # 大肥鱼书房 · 构建脚本
 set -e
 SRC="$(cd "$(dirname "$0")" && pwd)"
-VERSION="10.12"
+VERSION="10.15"
 OUTNAME="大肥鱼看书图文工作台手机版-v${VERSION}.apk"
 OUT="$SRC/build"
 KEYDIR="$(dirname "$SRC")"

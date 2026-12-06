@@ -49,6 +49,17 @@ const css = read('style.css');
   d === 0 ? ok('style.css 花括号配平') : bad('style.css 花括号不平衡（差值 ' + d + '）');
 }
 
+/* ---------- 3b. HTML 里不许有重复 id ----------
+   真实事故：文字层的画布和「文字」工具按钮都叫 drText，
+   getElementById 只返回先出现的画布，于是按钮点了永远不亮。 */
+{
+  const ids = [...read('index.html').matchAll(/\sid="([^"]+)"/g)].map(m => m[1]);
+  const seen = new Set(), dup = [];
+  ids.forEach(id => { if (seen.has(id)) dup.push(id); seen.add(id); });
+  dup.length ? bad('HTML 有重复 id：' + [...new Set(dup)].join(', '))
+             : ok('HTML id 无重复（' + ids.length + ' 个）');
+}
+
 /* ---------- 4. index.html div/section 配平 ---------- */
 const html = read('index.html');
 {
